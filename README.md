@@ -81,15 +81,19 @@ For Dictionary, PageRank and heat-kernel fits, the solver checks whether the act
 
 The [per-user diagnostics](DATA.md#fit-diagnostics) include the stopping reason, largest change in a coefficient on the last step, squared loss, simplex violation and a bound on possible further loss reduction. The bound helps interpret fits that reach the iteration limit. Diagnostics are optional and never control stopping. See the [projection benchmarks](benchmark/README.md#projection-benchmarks) for separate timings with and without active-set reuse and SIMD.
 
+The [experimental solver comparison](benchmark/README.md#experimental-solvers) tests gap-based stopping, an active-set method and a walk-space convex-hull method. On the three-step Yahoo Dictionary task with one-hot loss, the hull method sped up walks, fitting and scoring combined by 2.82×. It changed 15 of 7,307 target ranks by one place, with no change in top-10 hits. The library and command-line learner keep projected gradient as their solver.
+
 ## Tests and benchmarks
 
 The tests use Python 3.8 or later with only the standard library. Tests write their experiment outputs to temporary directories.
 
 | Command | What it checks |
 | --- | --- |
-| `make test` | [Fitting](tests/unit/fit.c), [simplex projection](tests/unit/projection.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) |
+| `make test` | [Fitting](tests/unit/fit.c), [simplex projection](tests/unit/projection.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) and [solver experiments](tests/integration/test_solvers.py) |
 | `make test-yahoo` | [Input checksums](data/in/yahoo/SHA256SUMS), all learned weight vectors, the two test results above and the [validation optima](tests/integration/test_yahoo.py) |
 | `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
+
+Build the separate research program with `make perdif_solvers` and run `python3 benchmark/solvers.py --reps 4 --json solvers.json` to compare training loss, scores, ranks and timings.
 
 To reproduce the [Yahoo measurements](benchmark/README.md), run `python3 benchmark/yahoo.py --threads 10 --reps 5 --cache both --json yahoo.json` after `make`. The [full-precision comparison](benchmark/README.md#full-precision-comparison) checks every candidate score and target rank before rounding.
 
