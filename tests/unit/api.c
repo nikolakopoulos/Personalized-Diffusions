@@ -87,20 +87,24 @@ static void test_joint_walk(void) {
     perdif_model_free(joint);
 }
 
+static void check_continuation(const double *theta, const double *mu, size_t k) {
+    double tail = 1;
+    for (size_t step = 0; step < k; ++step) {
+        double continuation = mu[k - 1 - step];
+        assert(continuation >= 0 && continuation <= 1);
+        near(theta[step], tail * (1 - continuation));
+        tail *= continuation;
+    }
+    near(theta[k], tail);
+}
+
 static void test_fit(void) {
     perdif_model *m = example_model();
     double theta[4], mu[3];
     for (int strategy = PERDIF_FREE; strategy <= PERDIF_DICTIONARY; ++strategy) {
         for (int loss = PERDIF_RMSE; loss <= PERDIF_PAIRWISE; ++loss) {
             OK(perdif_fit(m, ITEMS(0), ITEMS(1, 2), 3, strategy, loss, theta, mu));
-            double tail = 1;
-            for (size_t step = 0; step < 3; ++step) {
-                double continuation = mu[2 - step];
-                assert(continuation >= 0 && continuation <= 1);
-                near(theta[step], tail * (1 - continuation));
-                tail *= continuation;
-            }
-            near(theta[3], tail);
+            check_continuation(theta, mu, 3);
             if (strategy == PERDIF_SINGLE_BEST) {
                 near(theta[1], 1);
                 near(mu[0], 0);
@@ -217,6 +221,97 @@ static void test_batch_fit(void) {
     perdif_model_free(m);
 }
 
+static void test_hull_fit(size_t k) {
+    // Item 0 splits mass between two absorbing items. Item 3 cannot reach
+    // either. K=1 uses the walk Gram, K=31 the explicit profile design.
+    enum { users = 9, max_k = 31 };
+    const uint64_t offsets[] = {0, 2, 2, 2, 2}, ids[] = {1, 2};
+    const double weights[] = {5, 7};
+    const perdif_query reachable = {ITEMS(0), ITEMS(1, 2, 2)};
+    const perdif_query isolated = {ITEMS(3), ITEMS(1, 2, 2)};
+    perdif_query q[users];
+    for (size_t i = 0; i < users; ++i)
+        q[i] = i % 3 == 2 ? isolated : reachable;
+    perdif_model *m;
+    perdif_workspace *w;
+    OK(perdif_model_create(&m, 4, 2, offsets, ids, weights));
+    OK(perdif_workspace_create(&w, 4, k));
+    double theta[users * (max_k + 1)], other[users * (max_k + 1)], mu[users * max_k];
+    perdif_diagnostics d[users];
+    perdif_solver_info info[users];
+    for (int strategy = PERDIF_PPR; strategy <= PERDIF_DICTIONARY; ++strategy) {
+        for (int loss = PERDIF_RMSE; loss <= PERDIF_PAIRWISE; ++loss) {
+            OK(perdif_fit_batch_with_solver(m, w, q, users, strategy, loss, theta, mu,
+                                            PERDIF_SOLVER_HULL, PERDIF_PROJECTION_AUTO, d, info));
+            for (size_t i = 0; i < users; ++i) {
+                const double *t = theta + i * (k + 1);
+                check_continuation(t, mu + i * k, k);
+                assert(info[i].used == PERDIF_SOLVER_HULL);
+                assert(d[i].iterations == info[i].transfers && !d[i].projections_reused);
+                assert(d[i].max_change >= 0 && d[i].max_change <= 1);
+                assert((d[i].max_change > 0) == (info[i].transfers > 0));
+                assert(d[i].dual_gap >= 0 && d[i].dual_gap <= 1e-12);
+                assert(d[i].feasibility >= 0 && d[i].feasibility <= 1e-12);
+                if (i % 3 == 2) {
+                    assert(d[i].reason == PERDIF_STOP_ZERO_CURVATURE && !info[i].transfers);
+                    near(d[i].objective, loss == PERDIF_RMSE ? 1 : 3);
+                    continue;
+                }
+                // With z the total positive-step weight, the target has
+                // score 5z/12 and each duplicate negative has score 7z/12.
+                double z = 1 - t[0], pos = 5 * z / 12 - 1;
+                double neg = loss == PERDIF_RMSE ? 7 * z / 12 : -2 * z / 12 - 1;
+                near(d[i].objective, pos * pos + 2 * neg * neg);
+                assert(d[i].reason == PERDIF_STOP_GAP);
+                // Clamp the stationary point to the profile family's interval.
+                // For HK at K=31, truncating exp(1) is below double precision.
+                double optimum = loss == PERDIF_RMSE ? 60.0 / 123 : 12.0 / 33;
+                if (strategy == PERDIF_HK)
+                    optimum = k == 1 ? 0.5 : 1 - exp(-1.0);
+                if (strategy == PERDIF_PPR && k == 1) {
+                    double alpha = 0.01 + 14.0 / 17;
+                    optimum = fmin(optimum, alpha / (1 + alpha));
+                }
+                near(z, optimum);
+                if (strategy == PERDIF_DICTIONARY)
+                    assert(info[i].transfers > 0);
+            }
+
+            // Switching solvers on the same prepared workspace must preserve
+            // the default fit, including the uniform mixture on a zero design.
+            OK(perdif_fit_batch_with_solver(m, w, q, users, strategy, loss, other, NULL,
+                                            PERDIF_SOLVER_PROJECTED, PERDIF_PROJECTION_AUTO,
+                                            NULL, info));
+            for (size_t i = 0; i < users; ++i) {
+                assert(info[i].used == PERDIF_SOLVER_PROJECTED && !info[i].transfers);
+                if (i % 3 == 2)
+                    for (size_t j = i * (k + 1); j < (i + 1) * (k + 1); ++j)
+                        near(theta[j], other[j]);
+            }
+            double standard[users * (max_k + 1)];
+            OK(perdif_fit_batch(m, w, q, users, strategy, loss, standard, NULL));
+            for (size_t j = 0; j < users * (k + 1); ++j)
+                near(standard[j], other[j]);
+
+            // Reporting and the fallback policy must not change successful fits.
+            for (int mode = PERDIF_PROJECTION_AUTO; mode <= PERDIF_PROJECTION_REUSE; ++mode) {
+                perdif_diagnostics *diag = mode == PERDIF_PROJECTION_REUSE ? d : NULL;
+                perdif_solver_info *record = mode == PERDIF_PROJECTION_AUTO ? info : NULL;
+                OK(perdif_fit_batch_with_solver(m, w, q, users, strategy, loss, other, NULL,
+                                                PERDIF_SOLVER_HULL, mode, diag, record));
+                for (size_t j = 0; j < users * (k + 1); ++j)
+                    near(theta[j], other[j]);
+                if (record)
+                    assert(record[0].used == PERDIF_SOLVER_HULL);
+                if (diag)
+                    assert(diag[0].reason == PERDIF_STOP_GAP);
+            }
+        }
+    }
+    perdif_workspace_free(w);
+    perdif_model_free(m);
+}
+
 static void test_batch_errors(void) {
     perdif_workspace *w;
     INVALID(perdif_workspace_create(NULL, 3, 1));
@@ -239,6 +334,16 @@ static void test_batch_errors(void) {
     assert(strlen(perdif_projection_backend()) > 0);
     INVALID(perdif_fit_batch_ex(m, w, q, 1, PERDIF_FREE, PERDIF_RMSE,
                                 out, NULL, (perdif_projection)-1, NULL));
+    INVALID(perdif_fit_batch_with_solver(m, w, q, 1, PERDIF_DICTIONARY, PERDIF_RMSE,
+                                         out, NULL, (perdif_solver)-1, PERDIF_PROJECTION_AUTO,
+                                         NULL, NULL));
+    INVALID(perdif_fit_batch_with_solver(m, w, q, 1, PERDIF_DICTIONARY, PERDIF_RMSE,
+                                         out, NULL, PERDIF_SOLVER_HULL, (perdif_projection)-1,
+                                         NULL, NULL));
+    for (int strategy = PERDIF_FREE; strategy <= PERDIF_SINGLE_BEST; ++strategy)
+        INVALID(perdif_fit_batch_with_solver(m, w, q, 1, strategy, PERDIF_RMSE, out, NULL,
+                                             PERDIF_SOLVER_HULL, PERDIF_PROJECTION_AUTO,
+                                             NULL, NULL));
     INVALID(perdif_walks_batch(m, w, q, 0, out));
     INVALID(perdif_walks_batch(m, w, q, SIZE_MAX, out));
     INVALID(perdif_walks_batch(m, w, NULL, 1, out));
@@ -304,6 +409,8 @@ int main(void) {
     test_batch_scoring(1);
     test_batch_scoring(31);
     test_batch_fit();
+    test_hull_fit(1);
+    test_hull_fit(31);
     test_batch_errors();
     test_recoverable_errors();
     puts("PerDif public API tests passed.");

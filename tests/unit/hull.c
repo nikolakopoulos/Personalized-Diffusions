@@ -1,4 +1,4 @@
-// Analytic checks for the experimental walk-space solver.
+// Analytic checks for the production convex-hull solver.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -6,12 +6,12 @@
 #include <math.h>
 #include <stdio.h>
 
-#include "solvers.h"
+#include "optimization/hull.h"
 
 // Independently check all feasible directions from theta to a vertex.
 static size_t solve(const double *H, const double *b, const double *B, int s, int n, double *x) {
     size_t iterations;
-    assert(pd_hull(H, b, B, s, n, 1e-12, x, &iterations));
+    assert(pd_hull(H, b, B, s, n, 1e-12, x, &iterations, NULL));
     double mass = 0, theta[30] = {0};
     for (int j = 0; j < n; ++j) {
         assert(x[j] >= 0);
@@ -83,17 +83,17 @@ static void test_errors(void) {
     size_t count;
     double one = 1, x;
     assert(solve(&one, &one, &one, 1, 1, &x) == 0 && x == 1);
-    assert(!pd_hull(&one, &one, &one, 31, 1, 1e-12, &x, &count));
-    assert(!pd_hull(&one, &one, &one, 1, 0, 1e-12, &x, &count));
-    assert(!pd_hull(&one, &one, &one, 1, 1, NAN, &x, &count));
-    assert(!pd_hull(&one, &one, (double[]){NAN}, 1, 1, 1e-12, &x, &count));
+    assert(!pd_hull(&one, &one, &one, 31, 1, 1e-12, &x, &count, NULL));
+    assert(!pd_hull(&one, &one, &one, 1, 0, 1e-12, &x, &count, NULL));
+    assert(!pd_hull(&one, &one, &one, 1, 1, NAN, &x, &count, NULL));
+    assert(!pd_hull(&one, &one, (double[]){NAN}, 1, 1, 1e-12, &x, &count, NULL));
 
     // The narrow valley (x0-x1)^2 + 1e-6*x2^2 gives only tiny pairwise
     // transfers from the best vertex. Never certify an unfinished solve.
     const double H[] = {1, -1, 0, -1, 1, 0, 0, 0, 1e-6};
     const double B[] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     double weights[3];
-    assert(!pd_hull(H, (double[3]){0}, B, 3, 3, 1e-12, weights, &count));
+    assert(!pd_hull(H, (double[3]){0}, B, 3, 3, 1e-12, weights, &count, NULL));
     assert(count == 4096);
 }
 

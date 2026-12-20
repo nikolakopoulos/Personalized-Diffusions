@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(PerDif VERSION 1.2.0 LANGUAGES C)
+project(PerDif VERSION 1.3.0 LANGUAGES C)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
@@ -12,7 +12,7 @@ option(PERDIF_DISABLE_SIMD "Use portable simplex projection kernels" OFF)
 option(PERDIF_TEST_YAHOO "Run the complete Yahoo regression in CTest" OFF)
 
 include(cmake/PerDifCBLAS.cmake)
-set(optimizer_sources src/optimization/fit.c src/optimization/projection.c)
+set(optimizer_sources src/optimization/fit.c src/optimization/projection.c src/optimization/hull.c)
 if(PERDIF_DISABLE_SIMD)
   set_source_files_properties(src/optimization/projection.c tests/unit/projection.c PROPERTIES
     COMPILE_DEFINITIONS PERDIF_DISABLE_SIMD)
@@ -70,7 +70,7 @@ if(PERDIF_BUILD_BENCHMARKS)
 
     # Use the private optimizer kernels even when the installed library hides them.
     add_executable(perdif_solvers benchmark/solvers/main.c benchmark/solvers/active.c
-      benchmark/solvers/hull.c src/optimization/projection.c)
+      src/optimization/hull.c src/optimization/projection.c)
     target_include_directories(perdif_solvers PRIVATE cli src)
     target_compile_definitions(perdif_solvers PRIVATE _POSIX_C_SOURCE=200809L
       $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
@@ -92,9 +92,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_projection PRIVATE m)
   add_test(NAME projection COMMAND test_projection)
 
+  add_executable(test_hull tests/unit/hull.c src/optimization/hull.c)
+  target_include_directories(test_hull PRIVATE src)
+  add_executable(test_active tests/unit/active.c benchmark/solvers/active.c)
+  target_include_directories(test_active PRIVATE benchmark/solvers)
   foreach(method IN ITEMS active hull)
-    add_executable(test_${method} tests/unit/${method}.c benchmark/solvers/${method}.c)
-    target_include_directories(test_${method} PRIVATE benchmark/solvers)
     target_compile_features(test_${method} PRIVATE c_std_11)
     target_link_libraries(test_${method} PRIVATE m)
     add_test(NAME ${method} COMMAND test_${method})
@@ -109,7 +111,7 @@ if(BUILD_TESTING)
   endif()
   if(PERDIF_BUILD_CLI)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-    set(integration_tests cli cache)
+    set(integration_tests cli cache hull_benchmark)
     if(TARGET perdif_solvers)
       list(APPEND integration_tests solvers)
     endif()
@@ -124,9 +126,12 @@ if(BUILD_TESTING)
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -max_walk=10)
         add_test(NAME compare_projection COMMAND perdif_compare projection
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
+        add_test(NAME compare_hull COMMAND perdif_compare hull
+          -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
         add_test(NAME solver_study COMMAND perdif_solvers
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
-        set_tests_properties(compare_free compare_dictionary compare_validation compare_projection solver_study
+        set_tests_properties(compare_free compare_dictionary compare_validation
+          compare_projection compare_hull solver_study
           PROPERTIES
           ENVIRONMENT "OPENBLAS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
       endif()

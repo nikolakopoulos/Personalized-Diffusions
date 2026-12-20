@@ -68,18 +68,28 @@ static const char *reason_name(perdif_stop_reason reason) {
         return "zero-curvature";
     case PERDIF_STOP_SINGLE_BEST:
         return "single-best";
+    case PERDIF_STOP_GAP:
+        return "gap";
     }
     fail("Unknown fitting stop reason: %d", (int)reason);
 }
 
-static void write_diagnostics(output_t out, const perdif_diagnostics *rows, size_t users) {
+static void write_diagnostics(output_t out, const perdif_diagnostics *rows,
+                              const perdif_solver_info *info, size_t users) {
     fputs("user\titerations\tprojections_reused\treason\tmax_change\tobjective\tdual_gap\t"
-          "feasibility\n", out.file);
+          "feasibility", out.file);
+    if (info)
+        fputs("\tsolver\ttransfers", out.file);
+    fputc('\n', out.file);
     for (size_t i = 0; i < users; ++i) {
         const perdif_diagnostics *d = &rows[i];
-        fprintf(out.file, "%zu\t%zu\t%zu\t%s\t%.17g\t%.17g\t%.17g\t%.17g\n", i,
+        fprintf(out.file, "%zu\t%zu\t%zu\t%s\t%.17g\t%.17g\t%.17g\t%.17g", i,
                 d->iterations, d->projections_reused, reason_name(d->reason), d->max_change,
                 d->objective, d->dual_gap, d->feasibility);
+        if (info)
+            fprintf(out.file, "\t%s\t%zu",
+                    info[i].used == PERDIF_SOLVER_HULL ? "hull" : "projected", info[i].transfers);
+        fputc('\n', out.file);
     }
     close_output(out);
 }
@@ -181,6 +191,8 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
         write_text(f, "test_file", data->test_path);
         fprintf(f, "test_candidates\t%zu\nstrategy\t%s\nloss\t%s\n", data->test.count,
                 o->strategy_name, o->loss == PERDIF_RMSE ? "rmse" : "pairwise");
+        if (o->solver_name)
+            write_text(f, "solver", o->solver_name);
         write_text(f, "projection", o->projection_name);
         write_text(f, "projection_backend",
                    o->projection == PERDIF_PROJECTION_AUTO ? perdif_projection_backend() : "portable");
@@ -213,7 +225,7 @@ void write_results(const options_t *o, const dataset_t *data, const result_t *re
             write_matrix(open_output(params, name, ".mu"), r->mu, data->n_users, o->k);
             if (r->diagnostics)
                 write_diagnostics(open_output(params, name, ".diagnostics.tsv"), r->diagnostics,
-                                  data->n_users);
+                                  r->solver_info, data->n_users);
             write_test(scores, name, data->n_users, r->metrics);
         }
         if (o->save_scores) {

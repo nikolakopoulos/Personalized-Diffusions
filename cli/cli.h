@@ -15,9 +15,11 @@ typedef struct {
     char *legacy_test;
     const char *cache_dir; // Optional, borrowed from argv.
     const char *strategy_name;
+    const char *solver_name; // NULL when the default solver was implicit.
     const char *projection_name;
     perdif_strategy strategy;
     perdif_loss loss;
+    perdif_solver solver;
     perdif_projection projection;
     size_t k, user_threads, total_threads;
     bool selection, save_scores, reference, diagnostics;
@@ -45,6 +47,7 @@ typedef struct {
     double *theta, *mu, *scores;
     perdif_metrics *metrics; // Per test user or per validation step.
     perdif_diagnostics *diagnostics; // Optional, per fitted user.
+    perdif_solver_info *solver_info; // Only for hull diagnostics.
 } result_t;
 
 int run_command(int argc, char **argv, bool selection);

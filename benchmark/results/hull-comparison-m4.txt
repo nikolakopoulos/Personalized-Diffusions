@@ -1,0 +1,49 @@
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+strategy=dictionary loss=rmse transfers=4644 fallbacks=0 max_accepted_gap=4.7410472274829711e-13 max_loss_increase=0 changed_hits=0 max_rank_shift=1
+solver=projected hr=0.55289448474065961 arhr=0.29008599060261681 ndcg=0.35209371970956849
+solver=hull hr=0.55289448474065961 arhr=0.29008924905667588 ndcg=0.35209685011243902
+max_abs_theta=0.018432518388238284 max_abs_mu=0.074051683781501287
+scores=7307000 max_abs_scores=9.3439559320101367e-05 ranks=7307 changed_ranks=15
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+strategy=dictionary loss=pairwise transfers=1 fallbacks=0 max_accepted_gap=1.0684311179236185e-17 max_loss_increase=0 changed_hits=0 max_rank_shift=0
+solver=projected hr=0.55262077459969894 arhr=0.28918557113096438 ndcg=0.3513141322311874
+solver=hull hr=0.55262077459969894 arhr=0.28918557113096438 ndcg=0.3513141322311874
+max_abs_theta=0.010640945856431827 max_abs_mu=0.0076559627560569554
+scores=7307000 max_abs_scores=4.8787704178314406e-05 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+strategy=ppr loss=rmse transfers=4440 fallbacks=0 max_accepted_gap=8.279690402083579e-20 max_loss_increase=0 changed_hits=0 max_rank_shift=0
+solver=projected hr=0.54769399206240588 arhr=0.28572856860457618 ndcg=0.34755447299054049
+solver=hull hr=0.54769399206240588 arhr=0.28572856860457618 ndcg=0.34755447299054049
+max_abs_theta=0.0040897021362097385 max_abs_mu=0.0114105471589728
+scores=7307000 max_abs_scores=1.1113900877280205e-05 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+strategy=ppr loss=pairwise transfers=0 fallbacks=0 max_accepted_gap=0 max_loss_increase=0 changed_hits=0 max_rank_shift=0
+solver=projected hr=0.54700971671000409 arhr=0.28481636439074332 ndcg=0.34668437642725475
+solver=hull hr=0.54700971671000409 arhr=0.28481636439074332 ndcg=0.34668437642725475
+max_abs_theta=5.543511205630125e-10 max_abs_mu=9.3836703436711577e-07
+scores=7307000 max_abs_scores=1.3591246292472825e-11 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+strategy=hk loss=rmse transfers=251 fallbacks=0 max_accepted_gap=8.2069315045343188e-19 max_loss_increase=0 changed_hits=0 max_rank_shift=1
+solver=projected hr=0.5524839195292186 arhr=0.29004411946795788 ndcg=0.35194755146647233
+solver=hull hr=0.5524839195292186 arhr=0.29004737792201685 ndcg=0.35195068186934286
+max_abs_theta=0.017375136752195042 max_abs_mu=0.012138747213604972
+scores=7307000 max_abs_scores=8.4351362838290533e-05 ranks=7307 changed_ranks=14
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+strategy=hk loss=pairwise transfers=0 fallbacks=0 max_accepted_gap=0 max_loss_increase=0 changed_hits=0 max_rank_shift=0
+solver=projected hr=0.55289448474065961 arhr=0.28971018223447226 ndcg=0.35179207223538916
+solver=hull hr=0.55289448474065961 arhr=0.28971018223447226 ndcg=0.35179207223538916
+max_abs_theta=0.010354697000568791 max_abs_mu=0.0074511607280228764
+scores=7307000 max_abs_scores=4.3983289916598584e-05 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=10
+strategy=dictionary loss=rmse transfers=1111 fallbacks=0 max_accepted_gap=3.8959433337145138e-13 max_loss_increase=0 changed_hits=0 max_rank_shift=3
+solver=projected hr=0.52470234022170525 arhr=0.27697733853816903 ndcg=0.33553649670686664
+solver=hull hr=0.52470234022170525 arhr=0.27689804948939867 ndcg=0.33547802633836421
+max_abs_theta=0.011149227192175565 max_abs_mu=0.059449554015311767
+scores=7307000 max_abs_scores=0.00014063744128841281 ranks=7307 changed_ranks=37

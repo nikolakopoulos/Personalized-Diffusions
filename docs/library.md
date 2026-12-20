@@ -109,6 +109,33 @@ Only 15- and 30-coordinate projections can reuse a mask. The first projection of
 
 The [diagnostic fields](../DATA.md#fit-diagnostics) have the same meanings in C and in the TSV files. The [derivation](method.md#7-verify-projections-and-check-optimality) explains the simplex gap, its feasibility assumption and the special case of a discrete single-best fit.
 
+## Choose a solver
+
+Version 1.3 adds `perdif_fit_batch_with_solver`. For a CMake consumer that calls it, use `find_package(PerDif 1.3 CONFIG REQUIRED)`. Select `PERDIF_SOLVER_HULL` for Dictionary, PPR or HK with either loss. The existing scalar and batch entry points keep their behavior. Use a batch of one for a single hull fit. The new call accepts the same queries, workspace and output shapes as `perdif_fit_batch_ex`. You can switch solvers on a workspace between calls.
+
+```c
+/* Replace the fit call in the batch example. Supply n records in each
+   optional array, or pass NULL for either array independently. */
+size_t restarts = 0;
+status = perdif_fit_batch_with_solver(
+    model, work, train, n, PERDIF_DICTIONARY, PERDIF_RMSE, theta, NULL,
+    PERDIF_SOLVER_HULL, PERDIF_PROJECTION_AUTO, diagnostics, info);
+if (status == PERDIF_OK) {
+    for (size_t i = 0; i < n; ++i)
+        if (info[i].used == PERDIF_SOLVER_PROJECTED)
+            ++restarts;
+}
+```
+
+Here `info` points to *n* caller-owned `perdif_solver_info` records and `diagnostics` points to *n* `perdif_diagnostics` records. Omit the loop when passing a null `info` pointer. Check the status before reading any outputs.
+
+| Requested solver | Returned fit |
+| --- | --- |
+| `PERDIF_SOLVER_PROJECTED` | Same behavior as `perdif_fit_batch_ex` with the selected projection. No hull transfers. |
+| `PERDIF_SOLVER_HULL` | A feasible mixture with an estimated absolute gap at most `1e-12`, or a fresh projected-gradient fit using the supplied projection policy. Free and single-best return `PERDIF_INVALID_ARGUMENT`. |
+
+The [hull algorithm](method.md#9-fit-the-hull-in-production) permits exact zeros and can change test ranks. For a successful hull fit the reason is `PERDIF_STOP_GAP` or `PERDIF_STOP_ZERO_CURVATURE`. Iterations count transfers and `max_change` is the last transfer amount. No projections are reused. On fallback the ordinary diagnostic record describes only projected gradient. The separate `info[i].transfers` retains the number of completed transfers before restarting. A fallback can have a gap above the hull tolerance. Neither output array influences the numerical decisions.
+
 ## Optional joint user–item walk
 
 `perdif_model_bipartite` builds a separate graph from an existing item model, one history per user and a crossing probability. It places the *n* users before the *m* items. Start a walk from the singleton user ID and add *n* to each item ID when gathering candidates. The item scores occupy indices *n* through *n + m − 1*. Isolated nodes keep the mass that would have crossed. Free both models independently.

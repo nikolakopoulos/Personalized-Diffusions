@@ -53,12 +53,14 @@ class PerDif(unittest.TestCase):
             rows = csv.DictReader(f, delimiter="\t")
             return {row["key"]: row["value"] for row in rows}
 
-    def diagnostics(self):
+    def diagnostics(self, hull=False):
         with (self.params / "cycle.model.diagnostics.tsv").open() as f:
             rows = csv.DictReader(f, delimiter="\t")
-            self.assertEqual(rows.fieldnames, ["user", "iterations", "projections_reused",
-                                              "reason", "max_change", "objective",
-                                              "dual_gap", "feasibility"])
+            fields = ["user", "iterations", "projections_reused", "reason", "max_change",
+                      "objective", "dual_gap", "feasibility"]
+            if hull:
+                fields.extend(["solver", "transfers"])
+            self.assertEqual(rows.fieldnames, fields)
             return list(rows)
 
     def test_known_walk_lengths_and_scores(self):
@@ -202,6 +204,95 @@ class PerDif(unittest.TestCase):
             self.assertEqual(row["reason"], "single-best")
             self.assertEqual(int(row["iterations"]), 0)
             self.assertEqual(float(row["dual_gap"]), 0)
+
+    def test_explicit_projected_matches_default(self):
+        args = ["-strategy=dictionary", "-max_walk=3", "-diagnostics", "-save_vals"]
+        self.command("learn", *args)
+        meta = self.metadata(self.out / "learn.tsv")
+        self.assertNotIn("solver", meta)
+        files = {p: p.read_bytes() for p in self.out.rglob("*") if p.is_file()
+                 and p.name != "learn.tsv"}
+        self.command("learn", *args, "-solver=projected")
+        self.assertEqual(self.metadata(self.out / "learn.tsv"), dict(meta, solver="projected"))
+        self.assertEqual(files, {p: p.read_bytes() for p in files})
+        self.diagnostics()
+
+    def test_hull_diagnostics_and_threads(self):
+        self.repeat_users(11)
+        files = (self.params / "cycle.model.theta", self.params / "cycle.model.mu",
+                 self.pred / "w0.pred", self.pred / "cycle.model.results")
+        for strategy in ("dictionary", "ppr", "hk"):
+            for loss in ([], ["-bpr_fit"]):
+                with self.subTest(strategy=strategy, loss=loss):
+                    args = ["-solver=hull", "-strategy=" + strategy, "-max_walk=3",
+                            "-projection=reuse", "-save_vals", *loss]
+                    self.command("learn", *args, "-usr_threads=1")
+                    expected = [p.read_bytes() for p in files]
+                    self.command("learn", *args, "-usr_threads=2", "-diagnostics")
+                    self.assertEqual(expected, [p.read_bytes() for p in files])
+                    meta = self.metadata(self.out / "learn.tsv")
+                    self.assertEqual((meta["solver"], meta["projection"], meta["workers"]),
+                                     ("hull", "reuse", "2"))
+                    rows = self.diagnostics(hull=True)
+                    self.assertEqual([int(r["user"]) for r in rows], list(range(11)))
+                    for row in rows:
+                        self.assertEqual((row["solver"], row["reason"]), ("hull", "gap"))
+                        self.assertEqual(row["iterations"], row["transfers"])
+                        self.assertEqual(int(row["projections_reused"]), 0)
+                        self.assertTrue(0 <= float(row["dual_gap"]) <= 1e-12)
+                        self.assertTrue(0 <= float(row["feasibility"]) <= 1e-12)
+
+    def test_hull_transfer(self):
+        # User 2 reaches the target at step 1 and all four negatives at step 3.
+        # The optimum lies between two adjacent PageRank profiles.
+        (self.data / "CV.csr").write_text("1 2 2 5 3 6\n" + "1 4 2 1 3 1\n" * 4)
+        self.command("learn", "-strategy=ppr", "-solver=hull", "-max_walk=3", "-diagnostics")
+        row = self.diagnostics(hull=True)[1]
+        self.assertEqual((row["solver"], row["reason"], row["transfers"]), ("hull", "gap", "1"))
+        self.assertTrue(0 < float(row["max_change"]) < 1)
+        theta = matrix(self.params / "cycle.model.theta")[1]
+        self.assertAlmostEqual(float(row["objective"]), (1 - theta[1])**2 + 4 * theta[3]**2,
+                               delta=1e-9)
+
+    def test_hull_unreachable(self):
+        (self.data / "selected_item_models/cycle.model").write_text("\n" * 6)
+        self.command("learn", "-strategy=dictionary", "-solver=hull", "-diagnostics")
+        for row in self.diagnostics(hull=True):
+            self.assertEqual((row["solver"], row["reason"], row["transfers"]),
+                             ("hull", "zero-curvature", "0"))
+            self.assertEqual(float(row["objective"]), 1)
+
+    def test_hull_restarts_projected_at_transfer_cap(self):
+        # The target and negative probabilities are nearly proportional at
+        # every step. Only the first step perturbs their ratio by 1/200000.
+        (self.data / "selected_item_models/cycle.model").write_text(
+            "4 8001 5 200000 2 791999\n4 8000 5 200000\n\n3 1000000\n3 1000000\n")
+        (self.data / "R.csr").write_text("1 1\n")
+        (self.data / "R_full.csr").write_text("1 1 4 1\n")
+        (self.data / "CV.csr").write_text("1 4\n1 5\n")
+        (self.data / "TestSet.csr").write_text("1 5\n1 3\n")
+        files = (self.params / "cycle.model.theta", self.params / "cycle.model.mu",
+                 self.pred / "w0.pred", self.pred / "cycle.model.results")
+        for mode in ("baseline", "reuse"):
+            with self.subTest(mode=mode):
+                args = ["-strategy=dictionary", "-max_walk=3", "-projection=" + mode,
+                        "-diagnostics", "-save_vals"]
+                self.command("learn", *args, "-solver=projected")
+                expected = [p.read_bytes() for p in files]
+                projected = self.diagnostics()[0]
+                self.command("learn", *args, "-solver=hull")
+                self.assertEqual(expected, [p.read_bytes() for p in files])
+                self.assertEqual(self.diagnostics(hull=True)[0],
+                                 dict(projected, solver="projected", transfers="4096"))
+
+    def test_bad_solver_options(self):
+        for arg in ("-solver=", "-solver=active", "-solver=hull"):
+            self.command("learn", arg, success=False)
+        for arg in ("-solver=hull", "-solver=projected"):
+            self.command("mselect", arg, success=False)
+            self.command("learn", "-strategy=hk", "-reference", arg, success=False)
+        self.command("learn", "-solver=hull", "-strategy=free", success=False)
+        self.command("learn", "-strategy=single-best", "-solver=hull", success=False)
 
     def test_benchmark_correctness_checks(self):
         for script, flag in (("yahoo.py", "--check-scores"), ("projection.py", "--pairwise")):

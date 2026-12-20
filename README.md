@@ -63,25 +63,36 @@ By default both tools use `-dataset=yahoo` and `-max_walk=5`. The learner uses s
 
 Use `-usr_threads=N` to split users across workers, or `-num_threads=N` to divide the worker budget across models and users. When OpenBLAS also starts its own workers, try `OPENBLAS_NUM_THREADS=1` to avoid oversubscribing the CPU.
 
+## Opt in to convex-hull fitting
+
+Projected gradient remains the default for fitting mixtures. Use `-solver=hull` with `dictionary`, `ppr` or `hk` for either squared loss. The [batch C API](docs/library.md#choose-a-solver) supports the same choice.
+
+```sh
+./perdif_learn -strategy=dictionary -max_walk=3 -solver=hull -diagnostics \
+  -output_dir=data/out/hull-k3
+```
+
+The hull solver starts with the best individual profile and transfers weight between profiles until it meets the optimality test. If a fit cannot be certified, it restarts projected gradient for that user. Check the [per-user solver and transfer counts](DATA.md#fit-diagnostics) to identify retries.
+
+In the [Yahoo benchmark](benchmark/README.md#production-hull-solver) with three steps, one-hot loss and one worker, median wall time fell from **4.24 s to 1.66 s** on an Apple M4. Of 7,307 targets, 15 moved one place and none crossed the top-10 cutoff. Keep `-solver=projected` or omit the option to reproduce earlier runs.
+
 ## Run repeated experiments
 
 The commands process up to eight users together. Each worker reuses its walk buffers and fitting workspace. The learner accumulates test scores only for the requested candidates. The [batch C API](docs/library.md#batch-queries) also supports full-catalog scoring.
 
 - Add `-cache_dir=data/out/yahoo-cache` to reuse [parsed candidate lists](DATA.md#reuse-candidate-lists). The first run builds the cache. Later runs check the original files for changes.
-- Add `-reference` to run the scalar implementation for comparison. Both paths use the same fitting objectives, projection and stopping rules.
+- Add `-reference` to compare the default fit with the scalar implementation. This mode uses the original projection and stopping rules.
 - Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
 
 ## Inspect convergence
 
-For Dictionary, PageRank and heat-kernel fits, the solver checks whether the active profiles from the last iteration still determine the projection. It repeats the full search when the check fails. The default `auto` policy uses Arm NEON or x86 SSE2 where available and falls back to portable C.
+For Dictionary, PageRank and heat-kernel fits, projected gradient checks whether the active profiles from the last iteration still determine the projection. It repeats the full search when the check fails. The default `auto` policy uses Arm NEON or x86 SSE2 where available and falls back to portable C.
 
 ```sh
 ./perdif_learn -strategy=dictionary -max_walk=3 -diagnostics -output_dir=data/out/convergence
 ```
 
 The [per-user diagnostics](DATA.md#fit-diagnostics) include the stopping reason, largest change in a coefficient on the last step, squared loss, simplex violation and a bound on possible further loss reduction. The bound helps interpret fits that reach the iteration limit. Diagnostics are optional and never control stopping. See the [projection benchmarks](benchmark/README.md#projection-benchmarks) for separate timings with and without active-set reuse and SIMD.
-
-The [experimental solver comparison](benchmark/README.md#experimental-solvers) tests gap-based stopping, an active-set method and a walk-space convex-hull method. On the three-step Yahoo Dictionary task with one-hot loss, the hull method sped up walks, fitting and scoring combined by 2.82×. It changed 15 of 7,307 target ranks by one place, with no change in top-10 hits. The library and command-line learner keep projected gradient as their solver.
 
 ## Tests and benchmarks
 
@@ -92,6 +103,8 @@ The tests use Python 3.8 or later with only the standard library. Tests write th
 | `make test` | [Fitting](tests/unit/fit.c), [simplex projection](tests/unit/projection.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) and [solver experiments](tests/integration/test_solvers.py) |
 | `make test-yahoo` | [Input checksums](data/in/yahoo/SHA256SUMS), all learned weight vectors, the two test results above and the [validation optima](tests/integration/test_yahoo.py) |
 | `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
+
+Compare the two production solvers with `python3 benchmark/hull.py --threads 1 --reps 4 --json hull.json` after `make`. The [benchmark guide](benchmark/README.md#production-hull-solver) also covers full-precision comparisons.
 
 Build the separate research program with `make perdif_solvers` and run `python3 benchmark/solvers.py --reps 4 --json solvers.json` to compare training loss, scores, ranks and timings.
 

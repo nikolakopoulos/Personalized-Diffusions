@@ -2,6 +2,7 @@
 // this program changes the optimizer selected by the installed library.
 #include "cli.h"
 #include "optimization/quadratic.h"
+#include "optimization/hull.h"
 #include "solvers.h"
 
 #include <limits.h>
@@ -99,7 +100,7 @@ static void fit(run_t *run, enum method method, size_t u, const double *walks, i
     } else {
         limit = 1e-12;
         ok = method == ACTIVE ? pd_active(Q, Q + n * n, n, target, x, &steps)
-                              : pd_hull(H, b, B, s, n, target, x, &steps);
+                              : pd_hull(H, b, B, s, n, target, x, &steps, NULL);
     }
     run->steps += steps;
     double gap = ok ? certificate(H, b, B, s, n, x, theta) : INFINITY;
@@ -212,6 +213,8 @@ int main(int argc, char **argv) {
     if (!isfinite(tolerance) || tolerance <= 0 || (tol && *end))
         fail("Invalid PERDIF_GAP_TOL");
     options_t o = parse_options(argc, argv, false);
+    if (o.solver_name)
+        fail("-solver only applies to perdif_learn");
     if (o.k >= DIM || (o.strategy != PERDIF_DICTIONARY && o.strategy != PERDIF_PPR &&
                       o.strategy != PERDIF_HK) || o.reference || o.projection != PERDIF_PROJECTION_AUTO)
         fail("Use -strategy={dictionary|ppr|hk}, -max_walk=1..29 and automatic projection");

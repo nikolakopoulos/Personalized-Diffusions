@@ -120,8 +120,10 @@ static void learn(const worker_t *w, size_t m, size_t from, size_t count,
     // Fit on R, then start a fresh walk on R_full, including validation.
     if (workspace) {
         perdif_diagnostics *diag = result->diagnostics ? result->diagnostics + from : NULL;
-        check(perdif_fit_batch_ex(model->model, workspace, q, count, o->strategy, o->loss,
-                                  theta, mu, o->projection, diag), model, from);
+        perdif_solver_info *info = result->solver_info ? result->solver_info + from : NULL;
+        check(perdif_fit_batch_with_solver(model->model, workspace, q, count, o->strategy,
+                                           o->loss, theta, mu, o->solver, o->projection, diag, info),
+              model, from);
         queries(q, test, from, count);
         check(perdif_score_batch(model->model, workspace, q, count, theta, scores), model, from);
     } else {
@@ -234,8 +236,11 @@ int run_command(int argc, char **argv, bool selection) {
             out[m].metrics = allocate(data.n_users, sizeof(perdif_metrics));
             out[m].theta = allocate(product(data.n_users, args.k + 1), sizeof(double));
             out[m].mu = allocate(product(data.n_users, args.k), sizeof(double));
-            if (args.diagnostics)
+            if (args.diagnostics) {
                 out[m].diagnostics = allocate(data.n_users, sizeof(perdif_diagnostics));
+                if (args.solver == PERDIF_SOLVER_HULL)
+                    out[m].solver_info = allocate(data.n_users, sizeof(perdif_solver_info));
+            }
         }
         if (args.save_scores) {
             size_t count = selection ? data.train.count : data.test.count;
@@ -259,6 +264,7 @@ int run_command(int argc, char **argv, bool selection) {
         free(out[i].scores);
         free(out[i].metrics);
         free(out[i].diagnostics);
+        free(out[i].solver_info);
     }
     free(out);
     free_dataset(&data);

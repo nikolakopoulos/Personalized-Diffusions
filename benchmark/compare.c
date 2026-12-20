@@ -15,6 +15,9 @@ enum { BLOCK = 8 };
 typedef struct {
     double *theta, *mu, *scores;
     perdif_diagnostics diagnostics[BLOCK];
+    perdif_solver solver;
+    perdif_solver_info info[BLOCK];
+    perdif_metrics metrics;
     perdif_projection projection;
     double fit_s, score_s, walk_s;
 } run_t;
@@ -55,7 +58,11 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
         return;
     }
 
-    if (workspace)
+    if (run->solver == PERDIF_SOLVER_HULL)
+        check(perdif_fit_batch_with_solver(model, workspace, train, n, o->strategy, o->loss,
+                                           run->theta, run->mu, run->solver, run->projection,
+                                           run->diagnostics, run->info));
+    else if (workspace)
         check(perdif_fit_batch_ex(model, workspace, train, n, o->strategy, o->loss,
                                   run->theta, run->mu, run->projection,
                                   o->diagnostics ? run->diagnostics : NULL));
@@ -96,33 +103,89 @@ static size_t rank(const double *scores, size_t count) {
     return position;
 }
 
+// The two optimizers can legitimately disagree. Check the returned certificates
+// and report rank changes, including ones that cross the top-ten cutoff.
+typedef struct {
+    size_t fallbacks, transfers, changed_hits, largest_shift;
+    double max_gap, max_increase;
+} hull_check;
+
+static void compare_hull(run_t runs[2], size_t u, size_t width, hull_check *stats) {
+    const perdif_diagnostics *a = runs[0].diagnostics + u, *b = runs[1].diagnostics + u;
+    const perdif_solver_info *info = runs[1].info + u;
+    stats->transfers += info->transfers;
+    for (int i = 0; i < 2; ++i) {
+        const perdif_diagnostics *d = runs[i].diagnostics + u;
+        if (!isfinite(d->objective) || d->objective < 0 ||
+            !isfinite(d->dual_gap) || d->dual_gap < 0 ||
+            !isfinite(d->feasibility) || d->feasibility < 0 || d->feasibility > 1e-12)
+            fail("Invalid diagnostic or infeasible fit");
+    }
+    if (info->used == PERDIF_SOLVER_HULL) {
+        if (b->dual_gap > 1e-12 || b->iterations != info->transfers ||
+            (b->reason != PERDIF_STOP_GAP && b->reason != PERDIF_STOP_ZERO_CURVATURE))
+            fail("Uncertified hull fit");
+        stats->max_gap = fmax(stats->max_gap, b->dual_gap);
+    } else {
+        ++stats->fallbacks;
+        if (info->used != PERDIF_SOLVER_PROJECTED || b->objective != a->objective ||
+            b->reason != a->reason || b->iterations != a->iterations)
+            fail("Projected restart disagrees with the baseline");
+    }
+    const double delta = b->objective - a->objective;
+    // The direct sums of squares include the pairwise constant term.
+    const double slack = 1e-12 * fmax(1.0, a->objective);
+    if (delta > b->dual_gap + slack || -delta > a->dual_gap + slack)
+        fail("Objective difference outside the two optimality bounds");
+    stats->max_increase = fmax(stats->max_increase, delta);
+    for (int i = 0; i < 2; ++i) {
+        perdif_metrics m;
+        check(perdif_evaluate(runs[i].scores + u * width, width, TOP_N, &m));
+        runs[i].metrics.hr += m.hr;
+        runs[i].metrics.arhr += m.arhr;
+        runs[i].metrics.ndcg += m.ndcg;
+    }
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-help") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            puts("Usage: perdif_compare {learn|mselect|projection} [options]\n"
+            puts("Usage: perdif_compare {learn|mselect|projection|hull} [options]\n"
                  "Compare scalar and batch results at full precision on one calling thread.\n"
                  "projection compares two batch fits with diagnostics, baseline vs auto or reuse.\n"
+                 "hull compares projected and hull batch fits, allowing rank changes.\n"
                  "Data: -dataset=NAME -input_dir=PATH -cache_dir=PATH -max_walk=K\n"
                  "Fit options: -strategy={single-best|free|dictionary|ppr|hk} -bpr_fit\n"
                  "Example: perdif_compare projection -strategy=dictionary -max_walk=3\n"
-                 "Fails on changed ranks, nonfinite values, or absolute errors above 1e-8.");
+                 "Except in hull mode, changed ranks or absolute errors above 1e-8 fail.");
             return EXIT_SUCCESS;
         }
     }
     bool projection = argc >= 2 && !strcmp(argv[1], "projection");
-    if (argc < 2 || (!projection && strcmp(argv[1], "learn") && strcmp(argv[1], "mselect")))
-        fail("Usage: perdif_compare {learn|mselect|projection} [options]");
+    bool hull = argc >= 2 && !strcmp(argv[1], "hull");
+    if (argc < 2 || (!projection && !hull && strcmp(argv[1], "learn") && strcmp(argv[1], "mselect")))
+        fail("Usage: perdif_compare {learn|mselect|projection|hull} [options]");
     bool selection = !strcmp(argv[1], "mselect");
     options_t o = parse_options(argc - 1, argv + 1, selection);
+    if (o.solver_name)
+        fail("-solver only applies to perdif_learn");
+    if (hull && (o.reference || (o.strategy != PERDIF_DICTIONARY && o.strategy != PERDIF_PPR &&
+                                 o.strategy != PERDIF_HK)))
+        fail("Hull checks need a batched dictionary, ppr or hk fit");
     if (projection && (o.reference || o.projection == PERDIF_PROJECTION_BASELINE))
         fail("Choose -projection=auto or -projection=reuse to compare against baseline");
     if (projection && o.strategy == PERDIF_SINGLE_BEST)
         fail("Projection checks need a simplex fit, e.g. -strategy=dictionary");
-    o.diagnostics = projection;
+    o.diagnostics = projection || hull;
     dataset_t data = load_dataset(&o);
     size_t width = selection ? data.train.count : data.test.count;
     size_t rows = selection ? o.k + 1 : 1;
     run_t runs[2] = {{.projection = PERDIF_PROJECTION_BASELINE}, {.projection = o.projection}};
+    hull_check stats = {0};
+    if (hull) {
+        runs[0].projection = o.projection;
+        runs[1].solver = PERDIF_SOLVER_HULL;
+    }
     for (size_t i = 0; i < 2; ++i) {
         runs[i].scores = allocate(product(BLOCK, product(rows, width)), sizeof(double));
         if (!selection) {
@@ -130,9 +193,9 @@ int main(int argc, char **argv) {
             runs[i].mu = allocate(product(BLOCK, o.k), sizeof(double));
         }
     }
-    double *catalog = selection || projection ? NULL : allocate(data.n_items, sizeof(double));
+    double *catalog = selection || o.diagnostics ? NULL : allocate(data.n_items, sizeof(double));
     perdif_workspace *workspace[2] = {NULL, NULL};
-    if (projection)
+    if (o.diagnostics)
         check(perdif_workspace_create(&workspace[0], data.n_items, o.k));
     check(perdif_workspace_create(&workspace[1], data.n_items, o.k));
 
@@ -159,6 +222,8 @@ int main(int argc, char **argv) {
                 compare(runs[0].mu, runs[1].mu, n * o.k, &mu);
             }
             for (size_t u = 0; u < n; ++u) {
+                if (hull)
+                    compare_hull(runs, u, width, &stats);
                 if (projection) {
                     const perdif_diagnostics *a = &runs[0].diagnostics[u];
                     const perdif_diagnostics *b = &runs[1].diagnostics[u];
@@ -172,7 +237,14 @@ int main(int argc, char **argv) {
                     size_t offset = (u * rows + step) * width;
                     double *a = runs[0].scores + offset, *b = runs[1].scores + offset;
                     compare(a, b, width, &scores);
-                    changed += rank(a, width) != rank(b, width);
+                    size_t ra = rank(a, width), rb = rank(b, width);
+                    changed += ra != rb;
+                    if (hull) {
+                        size_t shift = ra > rb ? ra - rb : rb - ra;
+                        if (shift > stats.largest_shift)
+                            stats.largest_shift = shift;
+                        stats.changed_hits += (ra <= TOP_N) != (rb <= TOP_N);
+                    }
                     ++ranks;
                 }
             }
@@ -185,7 +257,18 @@ int main(int argc, char **argv) {
         printf("reference=baseline projection=%s changed_stops=%zu max_abs_objective=%.17g "
                "max_abs_dual_gap=%.17g max_abs_change=%.17g max_abs_feasibility=%.17g\n",
                o.projection_name, stops, objective, gap, change, feasibility);
-    if (selection)
+    if (hull) {
+        printf("strategy=%s loss=%s transfers=%zu fallbacks=%zu max_accepted_gap=%.17g "
+               "max_loss_increase=%.17g changed_hits=%zu max_rank_shift=%zu\n",
+               o.strategy_name, o.loss == PERDIF_PAIRWISE ? "pairwise" : "rmse",
+               stats.transfers, stats.fallbacks, stats.max_gap, stats.max_increase,
+               stats.changed_hits, stats.largest_shift);
+        for (int i = 0; i < 2; ++i)
+            printf("solver=%s hr=%.17g arhr=%.17g ndcg=%.17g\n", i ? "hull" : "projected",
+                   runs[i].metrics.hr / ranks, runs[i].metrics.arhr / ranks,
+                   runs[i].metrics.ndcg / ranks);
+        printf("max_abs_theta=%.17g max_abs_mu=%.17g\n", theta, mu);
+    } else if (selection)
         printf("reference_walk_s=%.9f batch_walk_s=%.9f\n", runs[0].walk_s, runs[1].walk_s);
     else {
         printf("reference_fit_s=%.9f batch_fit_s=%.9f reference_score_s=%.9f batch_score_s=%.9f\n",
@@ -207,6 +290,8 @@ int main(int argc, char **argv) {
     free(o.input_dir);
     free(o.output_dir);
     free(o.legacy_test);
+    if (hull)
+        return EXIT_SUCCESS;
     if (projection && (stops || objective > 1e-10 || gap > 1e-10 || change > 1e-12 ||
                        feasibility > 1e-12 || theta > 1e-12 || mu > 1e-12 || scores > 1e-12))
         return EXIT_FAILURE;

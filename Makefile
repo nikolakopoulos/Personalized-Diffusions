@@ -14,7 +14,7 @@ endif
 LDLIBS += $(BLAS_LIBS) -lm -pthread
 
 LIB = obj/src/sparse/model.o obj/src/diffusion/walk.o obj/src/diffusion/batch.o \
-      obj/src/optimization/fit.o obj/src/optimization/projection.o
+      obj/src/optimization/fit.o obj/src/optimization/projection.o obj/src/optimization/hull.o
 CLI = obj/cli/args.o obj/cli/cache.o obj/cli/input.o obj/cli/output.o obj/cli/run.o
 PROGRAMS = perdif_learn perdif_mselect
 .PHONY: all clean test test-yahoo example benchmark
@@ -30,18 +30,17 @@ obj/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -pthread -MMD -MP -c $< -o $@
 
-obj/fit_test: obj/tests/unit/fit.o obj/src/optimization/fit.o obj/src/optimization/projection.o
+obj/fit_test: obj/tests/unit/fit.o obj/src/optimization/fit.o obj/src/optimization/projection.o obj/src/optimization/hull.o
 obj/projection_test: obj/tests/unit/projection.o obj/src/optimization/projection.o
 obj/api_test: obj/tests/unit/api.o libperdif.a
 obj/quickstart: obj/examples/quickstart.o libperdif.a
 obj/benchmark_run: obj/benchmark/benchmark.o libperdif.a
-obj/tests/unit/active.o obj/tests/unit/hull.o: CPPFLAGS += -Ibenchmark/solvers
+obj/tests/unit/active.o: CPPFLAGS += -Ibenchmark/solvers
 obj/active_test: obj/tests/unit/active.o obj/benchmark/solvers/active.o
-obj/hull_test: obj/tests/unit/hull.o obj/benchmark/solvers/hull.o
+obj/hull_test: obj/tests/unit/hull.o obj/src/optimization/hull.o
 obj/benchmark/compare.o obj/benchmark/solvers/main.o: CPPFLAGS += -Icli
 perdif_compare: obj/benchmark/compare.o $(CLI) libperdif.a
-perdif_solvers: obj/benchmark/solvers/main.o obj/benchmark/solvers/active.o \
-                obj/benchmark/solvers/hull.o $(CLI) libperdif.a
+perdif_solvers: obj/benchmark/solvers/main.o obj/benchmark/solvers/active.o $(CLI) libperdif.a
 TESTS = obj/fit_test obj/projection_test obj/api_test obj/active_test obj/hull_test
 $(TESTS) obj/quickstart obj/benchmark_run perdif_compare perdif_solvers:
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -56,6 +55,7 @@ test: all $(TESTS) obj/quickstart perdif_solvers
 	python3 tests/integration/test_cli.py
 	python3 tests/integration/test_cache.py
 	python3 tests/integration/test_solvers.py
+	python3 tests/integration/test_hull_benchmark.py
 
 test-yahoo: all
 	OPENBLAS_NUM_THREADS=1 python3 tests/integration/test_yahoo.py
