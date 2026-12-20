@@ -81,3 +81,23 @@ The [batch implementation](../src/diffusion/batch.c) propagates up to eight colu
 The [prepared fitter](../src/optimization/fit.c) builds the profile matrix $B$ once per workspace configuration. Let $X$ be the candidate matrix after applying the loss-specific row transformation, $s=K+1$ and $d$ the number of profiles. When $s < \min(r,d)$, it forms $G=X^\top X$ and $b=-2X^\top y$ first. The dictionary quadratic has matrix $B^\top G B$ and linear term $B^\top b$. This avoids constructing an $r \times d$ candidate matrix. For longer walks or fewer candidates it uses the explicit product $XB$.
 
 Both routes solve the same objective in profile coordinates. Floating-point products can round differently. The [benchmark suite](../benchmark/README.md) compares the scalar and batch outputs at full precision. The [technical report](../output/pdf/perdif-optimizations.pdf) derives the cost of each route and reports measurements for the bundled data.
+
+## 7. Verify projections and check optimality
+
+Each gradient step produces a vector $v$. Translate by the maximum to obtain $z=v-\max_j(v_j)\mathbf{1}$. The projection has coordinates $p_j=\max(z_j-\tau,0)$. A nonempty proposed active set $A$ gives the only possible threshold on that set,
+
+$$
+\tau_A=\frac{\sum_{j\in A}z_j-1}{|A|}.
+$$
+
+The [projector](../src/optimization/projection.c) verifies $A=\{j:z_j>\tau_A\}$ across **all** coordinates. This both checks excluded profiles and ensures the selected coordinates sum to one before flooring. A stale proposal, a missing mask or a value within 64 machine epsilons of the threshold triggers a fresh search. The mask records strict support before the original floor and renormalization. The floor makes a weight's stored magnitude unreliable as an indicator of membership.
+
+For 15 or 30 coordinates, the optional NEON and SSE2 kernels vectorize the maximum, normalization and maximum-change calculation. Sums keep the original order. A 15-coordinate vector leaves one scalar tail. Other sizes use the original search.
+
+For the final feasible simplex variable $x$ and gradient $g=2Qx+c$, convexity gives a Frank–Wolfe gap
+
+$$
+0\le f(x)-f(x^\star)\le g^\top(x-x^\star)\le x^\top g-\min_j g_j.
+$$
+
+In Free, $x=\theta$, $Q=X^\top X$ and $c=-2X^\top y$. In a dictionary, $x$ holds profile coefficients, $Q=B^\top X^\top XB$ and $c=-2B^\top X^\top y$. The last inequality holds because a linear objective attains its minimum at a vertex of the simplex. The [diagnostics](../DATA.md#fit-diagnostics) sum $x_j(g_j-\min_i g_i)$, report feasibility separately and recompute squared residuals from the returned step weights. The gap estimates potential improvement in training loss, subject to floating-point error. Rank stability requires its own check. Single-best instead certifies the minimum over the enumerated lengths.

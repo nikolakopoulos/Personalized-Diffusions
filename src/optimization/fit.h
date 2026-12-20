@@ -24,5 +24,7 @@ void pd_fit_free(pd_fit_workspace *w);
 
 // Same input layout and output as pd_optimize. Does not retain either buffer.
 perdif_status pd_fit_run(pd_fit_workspace *w, const double *walks, double *theta);
+perdif_status pd_fit_run_ex(pd_fit_workspace *w, const double *walks, double *theta,
+                             perdif_projection mode, perdif_diagnostics *diagnostics);
 
 #endif

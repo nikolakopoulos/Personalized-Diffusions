@@ -210,7 +210,17 @@ perdif_status perdif_score_batch(const perdif_model *m, perdif_workspace *w,
 perdif_status perdif_fit_batch(const perdif_model *m, perdif_workspace *w,
                                const perdif_query *q, size_t count, perdif_strategy strategy,
                                perdif_loss loss, double *theta, double *mu) {
-    if (!valid_batch(m, w, q, count) || !theta)
+    return perdif_fit_batch_ex(m, w, q, count, strategy, loss, theta, mu,
+                               PERDIF_PROJECTION_AUTO, NULL);
+}
+
+perdif_status perdif_fit_batch_ex(const perdif_model *m, perdif_workspace *w,
+                                  const perdif_query *q, size_t count, perdif_strategy strategy,
+                                  perdif_loss loss, double *theta, double *mu,
+                                  perdif_projection projection, perdif_diagnostics *diagnostics) {
+    if (!valid_batch(m, w, q, count) || !theta ||
+        (unsigned)projection > PERDIF_PROJECTION_REUSE ||
+        (diagnostics && count > SIZE_MAX / sizeof(*diagnostics)))
         return PERDIF_INVALID_ARGUMENT;
     perdif_status status = prepare_fit(w, q->candidates.count, strategy, loss);
     if (status != PERDIF_OK)
@@ -223,7 +233,8 @@ perdif_status perdif_fit_batch(const perdif_model *m, perdif_workspace *w,
             return status;
         for (size_t l = 0; l < n; ++l) {
             double *weights = theta + (i + l) * steps;
-            status = pd_fit_run(w->fit, w->walks + l * steps * w->rows, weights);
+            status = pd_fit_run_ex(w->fit, w->walks + l * steps * w->rows, weights,
+                                   projection, diagnostics ? &diagnostics[i + l] : NULL);
             if (status != PERDIF_OK)
                 return status;
             if (mu)

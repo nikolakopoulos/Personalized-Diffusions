@@ -1,6 +1,6 @@
 # Datasets and experiment outputs
 
-The command-line programs read plain text files. If you already have the histories and item model in memory, see the [C interface](include/perdif/perdif.h) and [standalone example](examples/quickstart.c). **Files use one-based IDs. The C API uses zero-based IDs.**
+The command-line programs read plain text files. If you already have the histories and item model in memory, see the [C interface](include/perdif/perdif.h) and [standalone example](examples/quickstart.c). **Input files use one-based IDs. The C API and per-user outputs use zero-based IDs.**
 
 ## Run separate experiments
 
@@ -83,9 +83,43 @@ In the following table, `<model>` is the entire input model filename. Parameter 
 | --- | --- |
 | `model_parameters/<model>.theta` | Diffusion weights for lengths 0 through *K*, in ascending order. |
 | `model_parameters/<model>.mu` | The *K* continuation probabilities in the walk's time order. An unreachable step has probability zero by convention. |
+| `model_parameters/<model>.diagnostics.tsv` | With `perdif_learn -diagnostics`, one row per fit with a header. See [Fit diagnostics](#fit-diagnostics). |
 | `model_parameters/<model>.trend` | Validation HR, ARHR and NDCG by step. The first numeric row is a zero placeholder for step 0. Model selection considers steps 1 through *K*. |
 | `predictions/<model>.results` | Test metrics for each **zero-based** user index, followed by the mean. |
 | `predictions/w0.pred` | With `perdif_learn -save_vals`, the test target score followed by negative scores in candidate file order. |
 | `val_workspace/w0_step_6.pred` | With `perdif_mselect -save_vals`, validation scores at step 6. Set `-max_walk=6` or higher. |
 
 The `w0`, `w1`, … prefixes index the sorted model filenames, starting at zero. Each run replaces files with matching names. Use a fresh `-output_dir` for every configuration you want to keep.
+
+### Fit diagnostics
+
+To inspect convergence on the validation candidates, run
+
+```sh
+./perdif_learn -strategy=dictionary -projection=auto -diagnostics -output_dir=data/out/diagnostics
+```
+
+The learner records `projection`, `projection_backend` and `diagnostics` (`0` or `1`) in `learn.tsv`. Both flags require batched fitting. The scalar `-reference` path always reports `baseline` and `portable`.
+
+| Projection policy | How it computes a simplex projection |
+| --- | --- |
+| `baseline` | Find the active coordinates from scratch on every iteration. |
+| `reuse` | Try the previous iteration's active set for this user. Check that it still selects exactly the same coordinates and fall back to the baseline if it fails. |
+| `auto` (default) | Use the same check with the compiled backend (`neon`, `sse2` or `portable`). |
+
+Reuse and SIMD apply to 15- and 30-coordinate simplexes. Other sizes use the baseline. The backend entry identifies the compiled implementation for the policy, even when the fit skips projection.
+
+With `-diagnostics`, each model gets the following columns. Computing them leaves the stopping rule unchanged.
+
+| Column | Meaning |
+| --- | --- |
+| `user` | Zero-based user index matching the test results. |
+| `iterations` | Number of projected gradient steps. |
+| `projections_reused` | Steps that accepted the previous active set. |
+| `reason` | `tolerance` for a maximum coordinate change at most 10⁻⁶, `limit` for 10,000 steps without reaching tolerance, `zero-curvature` for a zero squared Gram norm, or `single-best` for exhaustive walk-length selection. |
+| `max_change` | Largest absolute coordinate change in the final step, or zero if no steps ran. |
+| `objective` | Full sum of squared residuals for the selected fitting loss. |
+| `dual_gap` | Upper bound on the remaining objective improvement for a feasible simplex point *x*, computed as *x*ᵀ*g* − min(*g*) with gradient *g*. |
+| `feasibility` | Larger of the absolute deviation of the weight sum from 1 and the largest violation of nonnegativity. |
+
+For `free`, *x* contains walk-length weights. For `ppr`, `hk` and `dictionary`, it contains profile mixture weights. For `single-best`, a zero gap means the selected length is optimal among individual lengths. It says nothing about the improvement possible with mixtures.

@@ -185,6 +185,23 @@ static void test_batch_fit(void) {
                     q[u].candidates.count = width;
                 }
                 OK(perdif_fit_batch(m, w, q, users, strategy, loss, theta, mu));
+                perdif_diagnostics baseline[users], diag[users];
+                double other[users * (k + 1)];
+                OK(perdif_fit_batch_ex(m, w, q, users, strategy, loss, other, NULL,
+                                       PERDIF_PROJECTION_BASELINE, baseline));
+                for (int mode = PERDIF_PROJECTION_AUTO; mode <= PERDIF_PROJECTION_REUSE; ++mode) {
+                    OK(perdif_fit_batch_ex(m, w, q, users, strategy, loss, other, NULL, mode, diag));
+                    for (size_t i = 0; i < users * (k + 1); ++i)
+                        assert(fabs(theta[i] - other[i]) < 1e-12);
+                    for (size_t u = 0; u < users; ++u) {
+                        assert(!baseline[u].projections_reused);
+                        assert(diag[u].reason == baseline[u].reason);
+                        assert(diag[u].iterations == baseline[u].iterations);
+                        assert(!diag[u].iterations || diag[u].projections_reused < diag[u].iterations);
+                        assert(fabs(diag[u].dual_gap - baseline[u].dual_gap) < 1e-12);
+                        assert(fabs(diag[u].objective - baseline[u].objective) < 1e-12);
+                    }
+                }
                 for (size_t u = 0; u < users; ++u) {
                     double t[k + 1], c[k];
                     OK(perdif_fit(m, q[u].history, q[u].candidates, k, strategy, loss, t, c));
@@ -219,6 +236,9 @@ static void test_batch_errors(void) {
     INVALID(perdif_walks_batch(m, w, q, 1, out));
     perdif_workspace_free(w);
     OK(perdif_workspace_create(&w, 3, 1));
+    assert(strlen(perdif_projection_backend()) > 0);
+    INVALID(perdif_fit_batch_ex(m, w, q, 1, PERDIF_FREE, PERDIF_RMSE,
+                                out, NULL, (perdif_projection)-1, NULL));
     INVALID(perdif_walks_batch(m, w, q, 0, out));
     INVALID(perdif_walks_batch(m, w, q, SIZE_MAX, out));
     INVALID(perdif_walks_batch(m, w, NULL, 1, out));

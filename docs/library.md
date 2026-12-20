@@ -87,6 +87,28 @@ perdif_workspace_free(work);
 
 Keep the same user order in `train` and `test`. Reuse the workspace for further calls before freeing it. Internally the library processes up to eight queries at a time. Training storage is created on demand and reused while the candidate count, strategy and loss stay the same. Share model data freely. Keep workspaces and outputs private to each caller. On any error discard the outputs of that call. The workspace remains reusable.
 
+### Fitting diagnostics and projection options
+
+Version 1.2 adds `perdif_fit_batch_ex`. It takes two more arguments after `mu`, a `perdif_projection` policy and an optional caller-owned array of *n* `perdif_diagnostics` records. The following call fills `diagnostics[j]` for `train[j]` using the same workspace and arrays as above.
+
+```c
+status = perdif_fit_batch_ex(model, work, train, n, PERDIF_DICTIONARY,
+                             PERDIF_RMSE, theta, NULL,
+                             PERDIF_PROJECTION_AUTO, diagnostics);
+```
+
+Call this in place of `perdif_fit_batch` while the workspace is alive. The ordinary function uses `PERDIF_PROJECTION_AUTO` and a null diagnostics pointer. Check the status before reading any records. A fit ending at the iteration limit returns its final coefficients and `PERDIF_OK`. Consult `reason` to distinguish that case from a tolerance stop.
+
+| Policy | Behavior |
+| --- | --- |
+| `PERDIF_PROJECTION_BASELINE` | Repeat the full threshold search. This also describes the scalar API. |
+| `PERDIF_PROJECTION_REUSE` | Verify a proposed active set with portable C. |
+| `PERDIF_PROJECTION_AUTO` | Verify the same proposal with the compiled SIMD backend when available. |
+
+Only 15- and 30-coordinate projections can reuse a mask. The first projection of every fit runs the full search. No mask crosses users or calls. `perdif_projection_backend()` returns a static string identifying the compiled automatic backend. Configure CMake with `-DPERDIF_DISABLE_SIMD=ON` or run `make clean` then `make PERDIF_DISABLE_SIMD=1` to disable explicit intrinsics.
+
+The [diagnostic fields](../DATA.md#fit-diagnostics) have the same meanings in C and in the TSV files. The [derivation](method.md#7-verify-projections-and-check-optimality) explains the simplex gap, its feasibility assumption and the special case of a discrete single-best fit.
+
 ## Optional joint user–item walk
 
 `perdif_model_bipartite` builds a separate graph from an existing item model, one history per user and a crossing probability. It places the *n* users before the *m* items. Start a walk from the singleton user ID and add *n* to each item ID when gathering candidates. The item scores occupy indices *n* through *n + m − 1*. Isolated nodes keep the mass that would have crossed. Free both models independently.

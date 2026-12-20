@@ -38,6 +38,8 @@ static void usage(bool selection) {
     else
         puts("  -strategy=NAME    single-best (default), free, dictionary, hk or ppr\n"
              "  -bpr_fit          Use pairwise fitting instead of squared rating error\n"
+             "  -projection=MODE  auto (default), baseline or reuse (batch only)\n"
+             "  -diagnostics      Write per-user fit diagnostics (batch only)\n"
              "  -save_vals        Write test scores for each user and candidate");
 }
 
@@ -72,6 +74,8 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"reference", no_argument, NULL, 'r'},
                                             {"strategy", required_argument, NULL, 's'},
                                             {"bpr_fit", no_argument, NULL, 'b'},
+                                            {"projection", required_argument, NULL, 'p'},
+                                            {"diagnostics", no_argument, NULL, 'D'},
                                             {"save_vals", no_argument, NULL, 'v'},
                                             {"target_metric", required_argument, NULL, 't'},
                                             {"itm_trsp", no_argument, NULL, 'i'},
@@ -89,7 +93,7 @@ options_t parse_options(int argc, char **argv, bool selection) {
 
     int opt;
     while ((opt = getopt_long_only(argc, argv, "h", options, NULL)) != -1) {
-        if (selection && (opt == 'b' || opt == 's'))
+        if (selection && (opt == 'b' || opt == 's' || opt == 'p' || opt == 'D'))
             fail("Fitting options only apply to perdif_learn");
         switch (opt) {
         case 'k':
@@ -113,6 +117,20 @@ options_t parse_options(int argc, char **argv, bool selection) {
         }
         case 'b':
             args.loss = PERDIF_PAIRWISE;
+            break;
+        case 'p':
+            if (!strcmp(optarg, "auto"))
+                args.projection = PERDIF_PROJECTION_AUTO;
+            else if (!strcmp(optarg, "baseline"))
+                args.projection = PERDIF_PROJECTION_BASELINE;
+            else if (!strcmp(optarg, "reuse"))
+                args.projection = PERDIF_PROJECTION_REUSE;
+            else
+                fail("Unknown projection mode: %s", optarg);
+            args.projection_name = optarg;
+            break;
+        case 'D':
+            args.diagnostics = true;
             break;
         case 'v':
             args.save_scores = true;
@@ -153,6 +171,12 @@ options_t parse_options(int argc, char **argv, bool selection) {
         fail("Unexpected argument: %s", argv[optind]);
     if (selection && args.save_scores && args.k < VALIDATION_STEP)
         fail("-save_vals requires -max_walk >= %d", VALIDATION_STEP);
+    if (args.reference && (args.projection_name || args.diagnostics))
+        fail("-projection and -diagnostics are incompatible with -reference");
+    if (!args.projection_name) {
+        args.projection = args.reference ? PERDIF_PROJECTION_BASELINE : PERDIF_PROJECTION_AUTO;
+        args.projection_name = args.reference ? "baseline" : "auto";
+    }
 
     args.input_dir = directory(input, "data/in", name);
     args.output_dir = directory(output, "data/out", name);

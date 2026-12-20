@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, candidate scoring and reduced Gram matrices},
+ pdfsubject={Batched walks, verified simplex projection and convergence diagnostics},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -61,20 +61,22 @@
 \color{Ink}
 \pdfbookmark[1]{Overview}{overview}
 {\sffamily\bfseries\fontsize{26}{31}\selectfont Efficient fitting and scoring in PerDif\par}
-{\sffamily\large\color{Teal}Batched graph walks, candidate scoring and reduced Gram matrices\par}
+{\sffamily\large\color{Teal}Batched graph walks, simplex projection and convergence diagnostics\par}
 \medskip
 \lbl{Abstract.}
 PerDif learns a distribution over walk lengths for each user. Many users share
 the same graph and diffusion profiles, yet their histories, targets and fitted
 weights differ. We describe how the C implementation shares a sparse traversal,
 reuses fitting storage and evaluates the dictionary objective through a small
-matrix of walk inner products. On the bundled Yahoo split, median run time
+matrix of walk inner products. In Phases I and II, median Yahoo run time
 with a warm candidate cache improved by \textbf{2.80$\times$ for Free},
 \textbf{1.80$\times$ for Dictionary} and \textbf{2.51$\times$ for validation}
 relative to the scalar path with text input. All 87,684 target ranks agreed
-with the scalar implementation, including those outside the top ten.
+with the scalar implementation. Phase III reuses verified active sets and reports
+a bound on further loss reduction. With one worker, Dictionary
+compute time fell from 6.46 to 4.05 seconds relative to the batched baseline.
 
-\subsection{How long does one experiment take?}
+\subsection{End-to-end results for Phases I and II}
 \blockstart
 \begin{tikzpicture}[x=3.28cm,y=.62cm,font=\small\sffamily]
 \foreach \x in {0,1,2,3}{
@@ -99,7 +101,7 @@ with the scalar implementation, including those outside the top ten.
 of five launches on an Apple M4 with ten workers. Shorter is faster. The warm-cache
 measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 
-\subsection{Two phases of implementation work}
+\subsection{Three phases of implementation work}
 \textbf{I. Reuse invariant data.} Store parsed candidate lists between experiments.
 Within a run, give each worker reusable buffers and a dictionary of normalized
 profiles. These changes reduce repeated parsing, allocation and setup.
@@ -107,6 +109,10 @@ profiles. These changes reduce repeated parsing, allocation and setup.
 \textbf{II. Share arithmetic and memory traffic.} Traverse an edge for several users at
 once. Accumulate only requested test scores. Form a dictionary quadratic from
 walk inner products while keeping the original constrained optimization problem.
+
+\textbf{III. Reuse active profiles.} Verify the previous support before searching
+again, vectorize independent operations and measure optimality at the final
+iterate. Pages 7--9 isolate these changes from the earlier speedups.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -290,7 +296,7 @@ last few bits, which motivates the score and rank comparisons on page~6.
 
 \where{\code{src/optimization/fit.c}, \code{tests/unit/fit.c} and \code{docs/method.md}.}
 \newpage
-\section{Measurements on the Yahoo split}
+\section{Yahoo results for Phases I and II}
 The bundled data contain 7,307 users and 3,312 items. Each user has a target
 and 999 sampled negatives on each split. The learner fits on the training
 history and validation candidates, then starts a new walk after adding the
@@ -303,7 +309,8 @@ An Apple M4 with 16\,GiB of memory ran macOS 27.2.1. The Make build used
 Apple Clang 21.0.0, C11, \code{-O3} and Accelerate. We requested one BLAS
 thread and ten CLI workers. Both paths use the same executable, solver,
 scheduler and output routines. The scalar option \code{-reference} uses
-individual queries and the explicit design. All timings refer to this build.
+individual queries and the explicit design. Pages 5 and 6 use the
+\href{https://github.com/nikolakopoulos/Personalized-Diffusions/tree/6dfddf63aa22fd5c8722e184d1fee8e34e7753a0}{Phase II revision \code{6dfddf6}}.
 
 The driver verifies the data manifest, primes the cache, then checks each mode
 once before measurement. Each of five trials launches all three modes in fresh
@@ -393,8 +400,8 @@ Batch & 0.761 & 0.648 & 5.829 & 0.684 & 2.591\\
 \note{Table 4.}{Median seconds for five single-worker runs. See \code{benchmark/results/phases-m4.txt}.}
 
 \subsection{Reproduce from the repository root}
-The commands below need a C11 compiler, CBLAS, POSIX threads, GNU Make
-and Python 3.8 or later. The scripts set the BLAS thread limit.
+To reproduce Tables 2--4, run these commands at revision \code{6dfddf6} with
+C11, CBLAS, POSIX threads, GNU Make and Python 3.8 or later.
 \begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
 make -j2 all perdif_compare
 make test test-yahoo
@@ -410,4 +417,181 @@ so rerun the comparison when changing compilers or numerical libraries.
 
 \where[Further details]{See \code{benchmark/README.md} for build flags, custom data, cache controls
 and the separate synthetic workload.}
+\newpage
+\section{Reusing a simplex projection}
+With a 30-profile dictionary, the same user may need thousands of gradient
+steps. Each step projects a new vector. The entries with positive projected
+weight often remain the same over many steps, even as the weights move.
+The implementation keeps these indices in a 32-bit mask, cleared before
+each user's first iteration.
+
+\subsection{Phase III-A  / Verified active sets}
+Let $v$ be the gradient step from page~4. Translate $z=v-(\max_j v_j)\one$
+for numerical stability. A translation by a constant leaves the Euclidean
+projection onto the probability simplex unchanged. For any proposed nonempty
+set $A$, compute
+\[
+   \tau_A=\frac{\sum_{j\in A} z_j-1}{|A|},
+   \qquad
+   p_j=\max\{z_j-\tau_A,0\}.
+\]
+If $\{j:z_j>\tau_A\}=A$, the entries of $p$ sum to one. The active coordinates
+all have the same offset and the inactive ones satisfy $z_j\le\tau_A$.
+These are the optimality conditions for the Euclidean projection. Checking
+all coordinates is essential because a previously inactive profile can enter.
+
+\blockstart
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily]
+\foreach \x/\label/\h/\t in {0/{Same support}/0.36/1.01,7.45/{Third profile enters}/1.30/1.01}{
+  \begin{scope}[shift={(\x,0)}]
+  \node[anchor=west,font=\sffamily\bfseries\small] at (0,2.37) {\label};
+  \draw[Rule] (0,0)--(5.9,0);
+  \foreach \i/\y in {1/1.8,2/1.22,3/\h,4/0.2}{
+    \ifnum\i=3 \fill[Rust] (\i-.60,0) rectangle (\i-.04,\y);
+    \else \fill[Slate] (\i-.60,0) rectangle (\i-.04,\y); \fi
+    \node[text=Slate,below] at (\i-.32,0) {\i};
+  }
+  \draw[Teal,dashed,line width=.8pt] (0,\t) -- (4.18,\t);
+  \node[anchor=west,text=Teal] at (4.2,\t) {$\tau_A$};
+  \end{scope}
+}
+\end{tikzpicture}
+\blockend
+\note{Figure 4.}{The proposal $A=\{1,2\}$ determines the dashed threshold.
+The left panel accepts the proposal. The right panel requires a fresh search.
+A common vertical shift makes the example easier to see.}
+
+The first step uses the original search. Subsequent steps also fall back if
+the proposed mask fails verification or any centered coordinate lies within
+$64\epsilon$ of the proposed threshold, where $\epsilon$ is double-precision
+machine epsilon. This conservative guard handles rounding near ties.
+The mask records strict membership \emph{before} the $10^{-10}$ floor and
+renormalization. A genuine positive weight can be smaller than the floor.
+
+\subsection{Phase III-B  / Vector operations}
+The 15- and 30-coordinate kernels use two doubles per instruction on Arm
+NEON or x86 SSE2 when available. They vectorize the maximum, division and
+largest absolute change. The odd last coordinate at size 15 is handled
+separately. Sums follow the original index order. Other sizes retain the full
+search. Portable C handles the same reuse check on targets without these
+instructions or when \code{PERDIF\_DISABLE\_SIMD} is enabled.
+
+\where{\code{src/optimization/projection.c} and \code{tests/unit/projection.c}.}
+\newpage
+\section{How close is a fit to optimal?}
+A small step and a small objective error answer different questions. The
+learner still stops at the historical tolerance or iteration limit. With
+\code{-diagnostics}, it also bounds how much the objective could improve.
+These measurements use the final coefficients and never change an iterate.
+
+\subsection{Phase III-C  / A certificate on the simplex}
+Let $f(x)=x^\top Qx+c^\top x+y^\top y$ and $g=2Qx+c$. For a feasible
+$x$ and a minimizer $x^\star$ on the same simplex, convexity implies
+\[
+  0\le f(x)-f(x^\star)
+  \le g^\top (x-x^\star)
+  \le \underbrace{x^\top g-\min_j g_j}_{\text{Frank--Wolfe gap}} .
+\]
+The last inequality holds because the minimum of a linear function on a simplex is the smallest entry of its coefficient vector. Free uses the walk weights directly.
+Dictionary, PageRank and heat-kernel fits use the profile coefficients.
+The reported bound therefore concerns the feasible family actually fitted.
+
+To limit cancellation, the implementation evaluates the gap as
+$\sum_j x_j(g_j-\min_i g_i)$. It recomputes the objective as a sum of squared
+residuals from the returned walk weights, including the positive row in
+pairwise mode. It also reports the simplex violation
+$\max\{|\one^\top x-1|,\max_j(-x_j)\}$. These are floating-point estimates.
+The bound above assumes exact arithmetic and feasibility.
+
+\subsection{What happened to the long fits?}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+\textbf{Yahoo Dictionary, $K=3$} & \textbf{Users} & \textbf{Median gap} &
+\textbf{95th percentile} & \textbf{Largest gap}\\
+\midrule
+All fits & 7,307 & $8.15\times10^{-12}$ & $1.61\times10^{-8}$ & $1.93\times10^{-7}$\\
+Iteration limit & 404 & $5.00\times10^{-8}$ & $1.26\times10^{-7}$ & $1.93\times10^{-7}$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 5.}{Absolute gaps in units of the unaveraged squared loss. The
+largest observed simplex violation was $2.22\times10^{-16}$. The second
+row is a subset of the first.}
+
+Of 7,307 fits, 6,903 met the step tolerance and 404 reached the limit.
+The latter accounted for 4,040,000 of 10,556,709 iterations, or 38.3\%.
+The median fit took 396 iterations. A gap bounds training loss within the
+chosen model family. It cannot guarantee an unchanged test rank, especially
+when candidate scores are nearly tied.
+
+\subsection{Two special cases}
+A zero squared Gram norm in working precision keeps the uniform starting
+point. The diagnostic record marks zero iterations. Single-best exhaustively
+checks the individual lengths. Its zero gap refers only to that finite choice,
+with no claim about the best mixture.
+
+\where{\code{src/optimization/fit.c}, \code{include/perdif/perdif.h} and the diagnostic columns in \code{DATA.md}.}
+\newpage
+\section{Comparing projection policies}
+We held the batched Yahoo Dictionary workload fixed at $K=3$ with squared
+loss. Baseline repeats the full search. Reuse verifies the previous active set
+in portable C. Auto adds explicit NEON instructions on this Apple M4.
+
+\subsection{Paired runs on one and ten workers}
+The driver verifies the input manifest, primes a private cache, then performs
+an untimed diagnostic pass for each policy. Six trials launch each setting in
+a fresh process. Starting order rotates so every setting occupies each position
+twice. Timed runs omit diagnostics and prediction dumps. The compiler,
+hardware and BLAS settings match page~5.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+\textbf{Workers} & \textbf{Policy} & \textbf{Compute} & \textbf{Compute range} &
+\textbf{Wall} & \textbf{Compute speedup}\\
+\midrule
+1 & Baseline & 6.458 & 6.412--6.715 & 6.715 & $1.00\times$\\
+  & Reuse & 4.287 & 4.249--4.506 & 4.522 & $1.51\times$\\
+  & Auto & \textbf{4.047} & 3.959--4.716 & 4.371 & $\mathbf{1.60}\times$\\
+\addlinespace[4pt]
+10 & Baseline & 1.372 & 1.313--1.481 & 1.680 & $1.00\times$\\
+   & Reuse & 1.111 & 1.045--1.272 & 1.448 & $1.24\times$\\
+   & Auto & \textbf{1.027} & 0.961--1.364 & 1.341 & $\mathbf{1.34}\times$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 6.}{Medians and observed compute ranges in seconds. Compute includes
+training walks, fitting, test scoring and evaluation. Ratios use the unrounded
+medians of the corresponding batch baseline.}
+
+Most of the measured gain came from avoiding repeated searches. Compared
+with portable reuse, the NEON path improved median compute time by factors
+of $1.06$ and $1.08$. Their ranges overlap. End-to-end speedups for Auto
+versus Baseline were $1.54\times$ and $1.25\times$. Inputs and output writing
+still take time. These ratios apply to the measured split and hardware.
+
+\subsection{Did the answers change?}
+Each optimized path reused the active set on 10,474,078 of 10,556,709
+iterations (99.22\%, counting first steps as misses).
+Both retained the same
+iteration counts and stopping reasons. Against the batch baseline, the
+maximum absolute differences in weights, continuation probabilities,
+objectives and gaps were zero. All 7,307,000 test scores and 7,307 ranks
+matched at full precision on this build.
+
+\subsection{Reproduce Phase III}
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+make -j2 all perdif_compare
+python3 benchmark/projection.py --threads 1 --reps 6 --json one.json
+python3 benchmark/projection.py --threads 10 --reps 6 --json ten.json
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+./perdif_compare projection -strategy=dictionary -max_walk=3 -projection=auto
+./perdif_compare projection -strategy=dictionary -max_walk=3 -projection=reuse
+\end{Verbatim}
+Use the Python trials for timings. The C comparisons include diagnostics.
+
+\where[Data]{Individual trials in \code{benchmark/results/}. Protocol in \code{benchmark/README.md}.}
 \end{document}

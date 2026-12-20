@@ -159,6 +159,13 @@ def run(args, workload, binary, folder):
         if meta.pop("kernels", None) != expected or ("cache_dir" in meta) != (mode == "cached"):
             raise ValueError(f"incorrect kernel or cache metadata for {mode}")
         meta.pop("cache_dir", None)
+        if not validation:
+            projection = "baseline" if mode == "reference" else "auto"
+            backends = ("portable",) if mode == "reference" else ("neon", "sse2", "portable")
+            if (meta.pop("projection", None) != projection
+                    or meta.pop("projection_backend", None) not in backends
+                    or meta.get("diagnostics") != "0"):
+                raise ValueError(f"incorrect fitting metadata for {mode}")
         return meta
 
     # Each mode gets an untimed correctness pass on the same inputs. Prime

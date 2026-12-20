@@ -71,13 +71,23 @@ The commands process up to eight users together. Each worker reuses its walk buf
 - Add `-reference` to run the scalar implementation for comparison. Both paths use the same fitting objectives, projection and stopping rules.
 - Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
 
+## Inspect convergence
+
+For Dictionary, PageRank and heat-kernel fits, the solver checks whether the active profiles from the last iteration still determine the projection. It repeats the full search when the check fails. The default `auto` policy uses Arm NEON or x86 SSE2 where available and falls back to portable C.
+
+```sh
+./perdif_learn -strategy=dictionary -max_walk=3 -diagnostics -output_dir=data/out/convergence
+```
+
+The [per-user diagnostics](DATA.md#fit-diagnostics) include the stopping reason, largest change in a coefficient on the last step, squared loss, simplex violation and a bound on possible further loss reduction. The bound helps interpret fits that reach the iteration limit. Diagnostics are optional and never control stopping. See the [projection benchmarks](benchmark/README.md#projection-benchmarks) for separate timings with and without active-set reuse and SIMD.
+
 ## Tests and benchmarks
 
 The tests use Python 3.8 or later with only the standard library. Tests write their experiment outputs to temporary directories.
 
 | Command | What it checks |
 | --- | --- |
-| `make test` | [Fitting](tests/unit/fit.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) |
+| `make test` | [Fitting](tests/unit/fit.c), [simplex projection](tests/unit/projection.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) |
 | `make test-yahoo` | [Input checksums](data/in/yahoo/SHA256SUMS), all learned weight vectors, the two test results above and the [validation optima](tests/integration/test_yahoo.py) |
 | `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
 
