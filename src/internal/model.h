@@ -13,4 +13,7 @@ struct perdif_model {
 
 void pd_advance(const perdif_model *model, const double *x, double *y);
 
+int pd_valid_theta(size_t k, const double *theta);
+void pd_continuation(const double *theta, size_t k, double *mu);
+
 #endif

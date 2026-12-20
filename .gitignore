@@ -11,3 +11,6 @@
 *.results
 *.pred
 .DS_Store
+/perdif_compare
+/tmp/pdfs/
+*.pdc

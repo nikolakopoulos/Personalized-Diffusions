@@ -112,6 +112,51 @@ PERDIF_API perdif_status perdif_score(
     const perdif_model *model, perdif_items history, size_t k,
     const double *theta, double *scores);
 
+/** One request in a batch. IDs and their order are local to this request. */
+typedef struct {
+    perdif_items history;
+    perdif_items candidates;
+} perdif_query;
+
+typedef struct perdif_workspace perdif_workspace;
+
+/**
+ * Allocate reusable scratch for models with n_nodes nodes and length K.
+ * Use one workspace per concurrent caller. It never owns a model or query.
+ * On failure *out is NULL. Freeing NULL is safe.
+ */
+PERDIF_API perdif_status perdif_workspace_create(
+    perdif_workspace **out, size_t n_nodes, size_t k);
+PERDIF_API void perdif_workspace_free(perdif_workspace *workspace);
+
+/**
+ * Batch calls take count > 0 requests, each with the same candidate count r.
+ * They accept arbitrary batch sizes and preserve request and candidate order.
+ * The same history and validation rules apply as for the scalar functions.
+ * The workspace supplies K. Arrays are contiguous in request-major order.
+ *
+ * Store count × (K + 1) × r values, then step-major within each request.
+ */
+PERDIF_API perdif_status perdif_walks_batch(
+    const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *queries, size_t count, double *walks);
+
+/** Fit count × (K + 1) weights and optionally count × K continuations.
+ * The workspace caches fitting storage for the last (r, strategy, loss).
+ */
+PERDIF_API perdif_status perdif_fit_batch(
+    const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *queries, size_t count, perdif_strategy strategy,
+    perdif_loss loss, double *theta, double *mu);
+
+/** Mix walks using count × (K + 1) weights. Return count × r scores.
+ * Set candidates to {NULL, 0} for every request to return count × n_nodes
+ * scores in node order. Repeated or previously seen candidates are allowed.
+ */
+PERDIF_API perdif_status perdif_score_batch(
+    const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *queries, size_t count, const double *theta, double *scores);
+
 /** One target at scores[0]. Tied negatives rank ahead. Misses return zeros. */
 PERDIF_API perdif_status perdif_evaluate(
     const double *scores, size_t count, size_t top_n, perdif_metrics *out);

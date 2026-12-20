@@ -13,6 +13,16 @@ From the repository root, build the commands with `make` and try two strategies 
 
 Both commands also accept `-dataset=NAME` (default `yahoo`). This shorthand reads `data/in/NAME/` and writes `data/out/NAME/`. The `-input_dir` and `-output_dir` flags override those paths independently, in any argument order. Each override points directly to a dataset or run directory. Relative paths start at the current working directory.
 
+## Reuse candidate lists
+
+For repeated runs on the same split, add `-cache_dir=data/out/yahoo-cache` to both commands above. Use a separate writable cache directory per dataset. Omit the flag to parse the text files directly without creating cache files.
+
+The first run parses the candidate text and writes `CV.csr.pdc` and `TestSet.csr.pdc`. Model selection uses only the first file. Each file stores one list of zero-based IDs per user with the target first and repeated negatives in their original positions. The cache uses 32-bit IDs for catalogs of up to 4,294,967,295 items and 64-bit IDs otherwise. The two Yahoo files together occupy about 56 MiB on disk.
+
+Every run still reads the original text to check its contents. A cache hit skips integer parsing and transposition. The reader checks the file version, dimensions, size, checksums and item bounds. Both paths validate candidates against the current histories. Missing or invalid source data fails the run. The CLI rebuilds stale or damaged cache files from the text and reports hits and writes on standard error.
+
+Use a trusted local directory. The native-endian format uses noncryptographic checksums (MurmurHash64A) to detect accidental changes. Concurrent commands can share the cache because each writer publishes a complete temporary file by atomic rename. Keep experiment outputs separate. You can delete the cache between runs.
+
 ## Inputs
 
 | Path | Contents | Used by |
@@ -64,6 +74,8 @@ For a complete six-item example with expected predictions, see [the command-line
 ## Outputs
 
 Both programs create their output directory and its subdirectories as needed. Each completed run writes a two-column metadata file, `learn.tsv` or `mselect.tsv`. It records the input path, dimensions, candidate counts, maximum walk length, evaluation cutoff, worker count, score-saving option and model order. The learner also records the test path, strategy and loss. Paths and names escape backslashes, tabs and line breaks as `\\`, `\t`, `\r` and `\n`.
+
+The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`.
 
 In the following table, `<model>` is the entire input model filename. Parameter and score matrices contain one row per user in input order, without a header.
 

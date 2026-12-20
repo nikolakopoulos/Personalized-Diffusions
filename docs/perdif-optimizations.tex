@@ -1,0 +1,413 @@
+% Build from the repository root with pdfLaTeX or latexmk. See benchmark/README.md.
+% All artwork and references are in this file. No data files or shell escape needed.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=26mm,top=27mm,bottom=25mm,headheight=24pt,headsep=13pt,footskip=30pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{newtxtext}
+\usepackage[semibold]{sourcesans}
+\usepackage[scaled=0.93]{inconsolata}
+\usepackage{amsmath}
+\usepackage{newtxmath}
+\usepackage{microtype}
+\usepackage{booktabs,tabularx,fancyhdr,titlesec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usepackage{fancyvrb}
+\usepackage{hyperref}
+
+\definecolor{Ink}{HTML}{172E42}
+\definecolor{Teal}{HTML}{006F6A}
+\definecolor{Slate}{HTML}{496278}
+\definecolor{Pale}{HTML}{E4F2EF}
+\definecolor{Rule}{HTML}{B7C8CF}
+\definecolor{Rust}{HTML}{9E471F}
+\hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
+ pdftitle={Efficient fitting and scoring in PerDif},
+ pdfsubject={Batched walks, candidate scoring and reduced Gram matrices},
+ pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\bfseries\color{Ink}PerDif\quad
+  {\color{Teal}\small\textls[95]{TECHNICAL REPORT}}}
+\fancyhead[R]{\sffamily\small\color{Slate}C11 implementation /  December 2026}
+\fancyfoot[L]{\sffamily\small\color{Slate}Efficient fitting and scoring in PerDif}
+\fancyfoot[R]{\sffamily\color{Teal}\bfseries\thepage}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{Rule}\leaders\hrule height .5pt\hfill}}
+\renewcommand{\footrulewidth}{0pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt plus 0.7pt minus 0.5pt}
+\setlength{\emergencystretch}{1.2em}
+\linespread{1.07}
+\raggedbottom
+\titleformat{\section}{\sffamily\bfseries\color{Ink}\fontsize{23}{26}\selectfont}
+  {\color{Teal}\thesection}{10pt}{}
+\titleformat{\subsection}{\sffamily\bfseries\color{Teal}\fontsize{14}{16}\selectfont}
+  {}{0pt}{}
+\titlespacing*{\section}{0pt}{0pt}{7pt}
+\titlespacing*{\subsection}{0pt}{10pt}{1pt}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\nnz}{\operatorname{nnz}}
+\newcommand{\one}{\mathbf{1}}
+\newcommand{\lbl}[1]{{\sffamily\bfseries\color{Teal}#1}}
+\newcommand{\note}[2]{\par\begingroup\small\sffamily\color{Slate}%
+  \textbf{\color{Ink}#1}\enspace #2\par\endgroup}
+\newcommand{\where}[2][Implementation]{\par\vfill{\color{Rule}\hrule height .5pt}\vspace{4pt}%
+  {\small\sffamily\color{Slate}\textbf{#1}\enspace #2\par}}
+\newcommand{\tablefont}{\small\sffamily\renewcommand{\arraystretch}{1.16}}
+\newcommand{\fighdr}[1]{{\small\sffamily\bfseries\color{Ink}#1}}
+\newcommand{\blockstart}{\par\smallskip\noindent\begin{minipage}{\linewidth}\centering}
+\newcommand{\blockend}{\end{minipage}\par}
+\begin{document}
+\color{Ink}
+\pdfbookmark[1]{Overview}{overview}
+{\sffamily\bfseries\fontsize{26}{31}\selectfont Efficient fitting and scoring in PerDif\par}
+{\sffamily\large\color{Teal}Batched graph walks, candidate scoring and reduced Gram matrices\par}
+\medskip
+\lbl{Abstract.}
+PerDif learns a distribution over walk lengths for each user. Many users share
+the same graph and diffusion profiles, yet their histories, targets and fitted
+weights differ. We describe how the C implementation shares a sparse traversal,
+reuses fitting storage and evaluates the dictionary objective through a small
+matrix of walk inner products. On the bundled Yahoo split, median run time
+with a warm candidate cache improved by \textbf{2.80$\times$ for Free},
+\textbf{1.80$\times$ for Dictionary} and \textbf{2.51$\times$ for validation}
+relative to the scalar path with text input. All 87,684 target ranks agreed
+with the scalar implementation, including those outside the top ten.
+
+\subsection{How long does one experiment take?}
+\blockstart
+\begin{tikzpicture}[x=3.28cm,y=.62cm,font=\small\sffamily]
+\foreach \x in {0,1,2,3}{
+ \draw[Rule!70,line width=.4pt] (\x,.25) -- (\x,9.85);
+ \node[below,text=Slate] at (\x,.25) {\x\,s};
+}
+\foreach \label/\y in {Free/8.45,Dictionary/5.1,Validation/1.75}
+ \node[anchor=east,text=Ink,font=\small\sffamily\bfseries] at (-.06,\y) {\label};
+\foreach \y/\x/\col in {9.35/1.684/Slate,8.45/1.404/Teal,7.55/0.601/Rust,
+ 6.00/2.888/Slate,5.1/2.205/Teal,4.2/1.607/Rust,
+ 2.65/2.452/Slate,1.75/1.297/Teal,.85/0.978/Rust}{
+ \fill[\col] (0,\y-.29) rectangle (\x,\y+.29);
+ \node[anchor=west,font=\footnotesize\sffamily] at (\x,\y) {\x};
+}
+\foreach \x/\label/\col in {-.53/{Scalar, text}/Slate,.64/{Batch, text}/Teal,1.85/{Batch, warm cache}/Rust}{
+ \fill[\col] (\x,10.66) rectangle ++(.09,.47);
+ \node[anchor=west] at (\x+.12,10.89) {\label};
+}
+\end{tikzpicture}
+\blockend
+\note{Figure 1.}{Wall time in seconds, including loading and output. Each bar is the median
+of five launches on an Apple M4 with ten workers. Shorter is faster. The warm-cache
+measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
+
+\subsection{Two phases of implementation work}
+\textbf{I. Reuse invariant data.} Store parsed candidate lists between experiments.
+Within a run, give each worker reusable buffers and a dictionary of normalized
+profiles. These changes reduce repeated parsing, allocation and setup.
+
+\textbf{II. Share arithmetic and memory traffic.} Traverse an edge for several users at
+once. Accumulate only requested test scores. Form a dictionary quadratic from
+walk inner products while keeping the original constrained optimization problem.
+
+\where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
+G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
+Diffusions for Top-N Recommendation}, RecSys 2019, pp.~260--268.}
+\newpage
+\section{Reuse across runs and users}
+The Yahoo learner
+reads two candidate files, each with 1,000 rows and 7,307 user--item pairs per
+row. The first row holds the targets. A worker needs one user's column at a time.
+Parsing all 14.6 million pairs and rearranging them for every run repeats work
+that depends only on the split.
+
+\subsection{Phase I  /  A validated candidate cache}
+With \code{-cache\_dir}, the first run converts the one-based text IDs to zero-based
+integers and writes each user's candidates contiguously. Each local binary file
+contains a format identifier, dimensions, a source checksum, the ordered IDs
+and a checksum of the header and payload. The two Yahoo caches occupy
+55.75\,MiB in total. A catalog with more than $2^{32}-1$ items uses 64-bit
+IDs on disk. The public API always receives 64-bit IDs.
+
+\blockstart
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily,
+  box/.style={draw=Rule,rounded corners=2pt,align=center,minimum height=1.1cm},
+  arr/.style={-{Stealth[length=2mm]},line width=.65pt,color=Slate}]
+\node[box,minimum width=2.4cm] (text) at (0,0) {Source text\\and cache};
+\node[box,minimum width=2.35cm] (check) at (3.35,0) {Check source\\and payload};
+\node[box,minimum width=3.6cm,fill=Pale] (hit) at (7.7,.78) {Read user rows};
+\node[box,minimum width=3.6cm] (miss) at (7.7,-.78) {Parse and transpose};
+\node[box,minimum width=2.65cm] (hist) at (11.85,0) {Validate against\\current history};
+\draw[arr] (text) -- (check);
+\draw[arr] (check.east) -- ++(.5,0) |- node[pos=.31,left,font=\scriptsize\sffamily] {hit} (hit);
+\draw[arr] (check.east) -- ++(.5,0) |- node[pos=.31,left,font=\scriptsize\sffamily] {miss} (miss);
+\draw[Slate,line width=.65pt] (hit.east) -| (10,0);
+\draw[arr] (10,0) -- (hist);
+\draw[Slate,line width=.65pt] (miss.east) -| (10,0);
+\end{tikzpicture}
+\blockend
+\note{Figure 2.}{Both routes preserve the target, negative order and repeated samples.
+After a miss, the writer publishes a fully validated file by atomic rename.}
+
+A hit still scans the source bytes. Checking file content catches edits that
+preserve size or timestamps. A missing source fails the run. An invalid cache
+triggers a rebuild. The native byte order and noncryptographic checksums suit
+a trusted local directory. Histories and item models are read on every run.
+
+\subsection{Phase I  /  One workspace per worker}
+An immutable model can serve many threads. Each worker owns its two walk
+buffers, a block of training walks and one optimizer. The first fit allocates the training storage.
+For a fixed walk limit $K$, candidate count $r$, strategy and loss, the prepared
+optimizer retains its matrices and the normalized dictionary $B$. It never
+reuses a user's solution as an initial guess.
+
+For $j=0,\ldots,14$, the PageRank profiles are proportional to
+$(1-a_j)a_j^k$ with $a_j=0.01+j/17$. Heat profiles are proportional to
+$t_j^k/k!$ with $t_j=1+10j/17$. Each column sums to one over $k=0,\ldots,K$.
+The recurrence $h_{k+1}=h_k t_j/(k+1)$ avoids explicit factorials. The
+combined dictionary has 30 columns. Each family alone has 15.
+
+\subsection{Scheduling and repeatability}
+A worker takes the next available block from a shared counter. The command
+groups consecutive users in sets of eight and partitions these sets into at
+most 1,024 blocks per model. Workers write to disjoint output rows.
+Validation combines block totals in a fixed order, independent of which
+worker finishes first.
+
+\where{\code{cli/cache.c}, \code{cli/input.c}, \code{src/optimization/fit.c} and \code{DATA.md}.}
+
+\newpage
+\section{One graph traversal for eight users}
+Let $W$ store outgoing weights on $m$ items. For $d_{\max}=\max_i(W\one)_i>0$,
+the model uses the row-stochastic transition matrix
+\[
+  P = W/d_{\max}+\operatorname{diag}\bigl(\one-W\one/d_{\max}\bigr).
+\]
+If all rows are zero, $P=I$. A user's column vector $p_0$ distributes unit mass
+uniformly over the distinct items in the history. Each step computes
+$p_{k+1}=P^\top p_k$. The implementation stores the diagonal correction separately.
+
+\subsection{Phase II  /  Batched sparse propagation}
+Stack $b$ independent columns in $H_k$. The operation $H_{k+1}=P^\top H_k$
+shares edge reads across users. For each source $i$ the implementation stores
+eight adjacent doubles and updates a destination row for each edge $(i,j)$.
+The correction for staying at $i$ follows all edge updates.
+
+\blockstart
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily]
+\foreach \x/\name in {0/{Source $i$ at step $k$},8.3/{Destination $j$ at step $k+1$}} {
+  \node[anchor=west,text=Slate] at (\x,.98) {\name};
+  \foreach \l in {1,...,8}{
+    \draw[draw=Rule,fill=Pale] (\x+.62*\l-.62,0) rectangle ++(.62,.61);
+    \node[text=Teal] at (\x+.62*\l-.31,.305) {\l};
+  }
+}
+\draw[Teal,line width=.85pt,-{Stealth[length=2.2mm]}] (5.1,.305) -- (8.13,.305)
+  node[midway,above,text=Ink] {scale by $W_{ij}/d_{\max}$}
+  node[midway,below,text=Slate] {and add};
+\end{tikzpicture}
+\blockend
+\note{Figure 3.}{Numbers denote independent users. One edge weight feeds eight
+updates. The implementation keeps the same source and edge order within each column.}
+
+Sources with zero mass in all columns require no edge visits. If users reach
+different parts of the graph early on, some lanes perform arithmetic on zeros.
+A partial block pads unused lanes with zeros. A singleton uses the scalar
+propagation routine. Eight is a tuning choice, independent of the API batch size.
+For $e$ stored edges, the worst-case work per block is $O(Kb(m+e))$ for
+$b$ lanes. A full block reads each active edge index and weight once per step,
+while carrying out a separate update for each user.
+
+\subsection{Phase II  /  Accumulate only requested scores}
+Let $S_u$ gather user $u$'s candidate IDs in order, including repetitions.
+Linearity gives the test scores
+\[
+  S_u\Bigl(\sum_{k=0}^K \theta_{uk}p_{uk}\Bigr)
+      =\sum_{k=0}^K \theta_{uk}\,S_u p_{uk}.
+\]
+A noncandidate can lie on a path to a candidate. Restricting intermediate
+states would delete such paths. Instead the worker retains all $m$ states and
+accumulates just $r$ scores. It skips exactly zero weights and stops when no
+column has any remaining weight. Full-catalog output is still available.
+
+\subsection{Working memory}
+For block width eight, two double-precision states occupy $2\cdot8m$ doubles,
+or 414\,KiB on Yahoo. Fitting stores $8r(K+1)$ more doubles, or 250\,KiB
+at $K=3$. The optimizer, candidate IDs and output arrays are additional.
+Increasing the worker count multiplies private storage. The graph is shared.
+
+\where{\code{src/diffusion/batch.c}, \code{src/diffusion/walk.c} and \code{cli/run.c}.}
+
+\newpage
+\section{A smaller Gram calculation}
+For a user with $r$ training candidates and $s=K+1$ lengths, write
+$A=[S p_0,\ldots,S p_K]\in\mathbb{R}^{r\times s}$. The library stores $A^\top$
+in step order. The default loss uses $X=A$ and $y=(1,0,\ldots,0)^\top$.
+The pairwise squared loss keeps $X_{0,:}=A_{0,:}$, sets
+$X_{i,:}=A_{0,:}-A_{i,:}$ for $i>0$ and uses $y=\one$. Differences are formed
+before any matrix products.
+
+\subsection{Phase II  /  Fit in the original coordinates}
+Free minimizes $\lVert X\theta-y\rVert_2^2$ on the probability simplex.
+For the dictionary model, let $B\in\mathbb{R}^{s\times d}$ hold the $d$ fixed
+profiles. Write $\theta=Bx$ and impose $x\ge 0$ and $\one^\top x=1$. The scalar path constructs $XB$
+explicitly. Associativity gives an alternative evaluation of the same objective.
+\begin{align*}
+  G &= X^\top X, & b &= -2X^\top y,\\
+  Q &= (XB)^\top (XB)=B^\top G B, &
+  c &= -2(XB)^\top y=B^\top b,\\[-1pt]
+  \lVert XBx-y\rVert_2^2 &= x^\top Qx+c^\top x+y^\top y. &&
+\end{align*}
+For $s<\min(r,d)$ the prepared path computes $G$, then $GB$, then $Q$.
+Otherwise it forms $XB$ directly to avoid a large $s\times s$ intermediate.
+Free uses $G$ and $b$ directly. Single-best checks the individual lengths and
+keeps the earliest minimizer.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llr@{}}
+\toprule
+\textbf{Construction} & \textbf{Products for the quadratic term} & \textbf{Yahoo, $K=3$}\\
+\midrule
+Explicit $XB$, then $(XB)^\top (XB)$ & $rsd+rd^2$ & 1,020,000\\
+Reduced $G$, then $GB$ and $B^\top(GB)$ & $rs^2+s^2d+sd^2$ & 20,080\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 1.}{Scalar multiplication counts for dense matrix products with
+$r=1{,}000$, $s=4$ and $d=30$. They exclude the linear term, projection and
+all iterations. The avoided $1{,}000\times30$ matrix alone occupies 234.4\,KiB.}
+
+\subsection{What stays fixed}
+Both paths start from uniform coefficients. Each iteration takes a gradient
+step $x-\eta(2Qx+c)$ with $\eta=0.95/\lVert Q\rVert_F$, projects onto the
+simplex, assigns $10^{-10}$ to inactive entries and renormalizes. A zero Gram
+matrix keeps the uniform solution. The iteration stops at a maximum coordinate
+change of $10^{-6}$ or after 10,000 steps.
+
+Each iteration still multiplies a $d\times d$ matrix by a vector.
+Consequently, a large reduction in the product count for setup can yield a
+modest reduction in total fitting time. Regrouping products can also alter the
+last few bits, which motivates the score and rank comparisons on page~6.
+
+\where{\code{src/optimization/fit.c}, \code{tests/unit/fit.c} and \code{docs/method.md}.}
+\newpage
+\section{Measurements on the Yahoo split}
+The bundled data contain 7,307 users and 3,312 items. Each user has a target
+and 999 sampled negatives on each split. The learner fits on the training
+history and validation candidates, then starts a new walk after adding the
+validation interaction. It scores the test candidates. Both learning runs use
+squared error with $K=3$. Validation uses its own graph and evaluates lengths
+1 through 10 without fitting a mixture.
+
+\subsection{End-to-end protocol}
+An Apple M4 with 16\,GiB of memory ran macOS 27.2.1. The Make build used
+Apple Clang 21.0.0, C11, \code{-O3} and Accelerate. We requested one BLAS
+thread and ten CLI workers. Both paths use the same executable, solver,
+scheduler and output routines. The scalar option \code{-reference} uses
+individual queries and the explicit design. All timings refer to this build.
+
+The driver verifies the data manifest, primes the cache, then checks each mode
+once before measurement. Each of five trials launches all three modes in fresh
+processes, reversing the order on alternate trials. The filesystem is warm.
+The commands write their normal results without optional score dumps.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+\textbf{Workload} & \textbf{Path and input} & \textbf{Load} & \textbf{Compute} &
+\textbf{Wall} & \textbf{Wall range}\\
+\midrule
+Free & Scalar, text & 0.959 & 0.636 & 1.684 & 1.574--1.803\\
+ & Batch, text & 1.044 & 0.369 & 1.404 & 1.359--1.895\\
+ & Batch, warm cache & 0.228 & 0.319 & \textbf{0.601} & 0.538--0.692\\
+\addlinespace[4pt]
+Dictionary & Scalar, text & 0.953 & 1.797 & 2.888 & 2.593--2.965\\
+ & Batch, text & 0.931 & 1.134 & 2.205 & 2.093--2.370\\
+ & Batch, warm cache & 0.214 & 1.352 & \textbf{1.607} & 1.585--2.019\\
+\addlinespace[4pt]
+Validation & Scalar, text & 0.494 & 1.923 & 2.452 & 2.329--2.501\\
+ & Batch, text & 0.526 & 0.722 & 1.297 & 1.168--1.313\\
+ & Batch, warm cache & 0.166 & 0.815 & \textbf{0.978} & 0.937--1.063\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 2.}{Medians and observed wall-time ranges in seconds. Compute includes
+worker setup and evaluation. Wall includes process startup, result writing and cleanup.
+The medians of individual stages need not sum to the median wall time.}
+
+\subsection{Interpreting the differences}
+Holding text input fixed, median compute speedups were $1.72\times$ for Free,
+$1.59\times$ for Dictionary and $2.66\times$ for validation. Validation spends
+most of its time walking, so more of its work benefits from sharing edge reads.
+Free with text input spent most of its optimized run loading data.
+
+For the same batch code, the warm cache reduced median input time by factors
+of $4.58$, $4.35$ and $3.16$ respectively. The compute stage uses identical
+kernels in these two modes. Its variation illustrates timing noise on a shared
+machine. The overlapping Free wall-time ranges warrant care when interpreting
+the difference between its two text runs.
+
+\where[Data]{Raw trials, environment and checks are in \code{benchmark/results/yahoo-m4.json}.}
+\newpage
+\section{Numerical checks and reproduction}
+A small error in a score can change an item's rank near a tie. The comparison
+program calls both public APIs on the same queries before text formatting.
+It checks each learned weight $\theta_k$, continuation probability $\mu_j$,
+candidate score and target rank. Each method scores with its own fitted
+weights. A tie counts against the target, so the rank is
+$1+\sum_{i=1}^{r-1}\mathbf{1}\{s_i\ge s_0\}$, including ranks outside the top ten.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+\textbf{Workload} & \textbf{Scores} & \textbf{Max $|\Delta\theta|$} & \textbf{Max $|\Delta\mu|$}
+ & \textbf{Max $|\Delta s|$} & \textbf{Ranks changed}\\
+\midrule
+Free & 7,307,000 & 0 & 0 & 0 & 0 / 7,307\\
+Dictionary & 7,307,000 & $5.24\times 10^{-14}$ & $3.69\times 10^{-14}$ & $1.98\times 10^{-16}$ & 0 / 7,307\\
+Validation & 73,070,000 & --- & --- & 0 & 0 / 73,070\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 3.}{Maximum absolute differences on the measured build. Each positive
+validation length is checked. The program rejects nonfinite values, any rank change
+or an absolute difference greater than $10^{-8}$.}
+
+\subsection{Separating fitting from scoring}
+A second measurement uses a single caller. Successive blocks alternate which API runs first. Calls are timed individually by phase, excluding input, query setup
+and comparison. Fitting includes the training walks. Scalar scoring includes
+gathering candidates from the full catalog.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+& \textbf{Free fit} & \textbf{Free score} & \textbf{Dict. fit} & \textbf{Dict. score} & \textbf{Validation walks}\\
+\midrule
+Scalar & 1.733 & 1.616 & 6.888 & 1.663 & 7.344\\
+Batch & 0.761 & 0.648 & 5.829 & 0.684 & 2.591\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 4.}{Median seconds for five single-worker runs. See \code{benchmark/results/phases-m4.txt}.}
+
+\subsection{Reproduce from the repository root}
+The commands below need a C11 compiler, CBLAS, POSIX threads, GNU Make
+and Python 3.8 or later. The scripts set the BLAS thread limit.
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+make -j2 all perdif_compare
+make test test-yahoo
+python3 benchmark/yahoo.py --threads 10 --reps 5 --cache both --json yahoo.json
+sh benchmark/phases.sh > phases.txt
+\end{Verbatim}
+
+\textbf{Scope.} These measurements describe one split, two strategies and one
+machine. Graph density, overlap of reachable neighborhoods, BLAS and memory
+bandwidth all affect the result. The cache helps repeated runs. The scalar API
+remains useful for isolated requests. A change in platform can alter rounding,
+so rerun the comparison when changing compilers or numerical libraries.
+
+\where[Further details]{See \code{benchmark/README.md} for build flags, custom data, cache controls
+and the separate synthetic workload.}
+\end{document}

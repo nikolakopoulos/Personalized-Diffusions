@@ -8,7 +8,7 @@ The equation numbers below refer to [Personalized Diffusions for Top-N Recommend
 | Run a walk and gather the validation scores | $S_u E_u$ in Theorem 2.1 | [`perdif_walks`](../src/diffusion/walk.c) |
 | Fit each user's weights | Equations 15 and 16 | [`pd_optimize`](../src/optimization/fit.c) |
 | Build the diffusion profiles | Equations 17–19 | [`profiles`](../src/optimization/fit.c) |
-| Recover the continuation probabilities | Equation 14 | [`continuation`](../src/diffusion/walk.c) |
+| Recover the continuation probabilities | Equation 14 | [`pd_continuation`](../src/diffusion/walk.c) |
 | Score all items | Equation 6, expanded using Theorem 2.1 | [`perdif_score`](../src/diffusion/walk.c) |
 
 ## 1. Prepare an item model
@@ -73,3 +73,11 @@ The scoring call returns one value per item. It streams the weighted sum using t
 The CLI evaluates one target against 999 sampled negatives on Yahoo. A target's rank is one plus the number of negatives scoring at least as high. At rank $q\le 10$ the contributions are $1$, $1/q$ and $1/\log_2(1+q)$ for HR, ARHR and NDCG. Misses contribute zero. The CLI averages over users.
 
 The [model selection command](../cli/run.c) evaluates each fixed positive walk length on validation data before per-user fitting. It records a separate optimum for each metric. The [full regression test](../tests/integration/test_yahoo.py) checks these choices and the held-out metrics for Free and Par.
+
+## 6. Share work across users
+
+The [batch implementation](../src/diffusion/batch.c) propagates up to eight columns of probabilities through the same item graph. A source with zero mass in every column needs no edge visits. For a query with candidate selector $S_u$, scoring accumulates $\sum_k \theta_k S_u p_k$. All nodes remain available for intermediate steps. An item outside the candidate list can still lie on a path to the target.
+
+The [prepared fitter](../src/optimization/fit.c) builds the profile matrix $B$ once per workspace configuration. Let $X$ be the candidate matrix after applying the loss-specific row transformation, $s=K+1$ and $d$ the number of profiles. When $s < \min(r,d)$, it forms $G=X^\top X$ and $b=-2X^\top y$ first. The dictionary quadratic has matrix $B^\top G B$ and linear term $B^\top b$. This avoids constructing an $r \times d$ candidate matrix. For longer walks or fewer candidates it uses the explicit product $XB$.
+
+Both routes solve the same objective in profile coordinates. Floating-point products can round differently. The [benchmark suite](../benchmark/README.md) compares the scalar and batch outputs at full precision. The [technical report](../output/pdf/perdif-optimizations.pdf) derives the cost of each route and reports measurements for the bundled data.

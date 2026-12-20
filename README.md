@@ -1,6 +1,6 @@
 # PerDif · Personalized Diffusions for Top-N Recommendation
 
-[Paper (PDF)](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf) · [RecSys 2019](https://doi.org/10.1145/3298689.3346985) · [Method](docs/method.md) · [C API](docs/library.md) · [Data formats](DATA.md) · [Benchmarks](benchmark/README.md) · [Cite](#citation)
+[Paper (PDF)](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf) · [RecSys 2019](https://doi.org/10.1145/3298689.3346985) · [Method](docs/method.md) · [C API](docs/library.md) · [Data formats](DATA.md) · [Benchmarks](benchmark/README.md) · [Technical report (PDF)](output/pdf/perdif-optimizations.pdf) · [Cite](#citation)
 
 How far should a recommender walk from a user's past interactions? PerDif learns a separate answer for each user. It starts with the items they have seen, walks on an item graph, and learns how much weight to put on each walk length.
 
@@ -63,15 +63,25 @@ By default both tools use `-dataset=yahoo` and `-max_walk=5`. The learner uses s
 
 Use `-usr_threads=N` to split users across workers, or `-num_threads=N` to divide the worker budget across models and users. When OpenBLAS also starts its own workers, try `OPENBLAS_NUM_THREADS=1` to avoid oversubscribing the CPU.
 
+## Run repeated experiments
+
+The commands process up to eight users together. Each worker reuses its walk buffers and fitting workspace. The learner accumulates test scores only for the requested candidates. The [batch C API](docs/library.md#batch-queries) also supports full-catalog scoring.
+
+- Add `-cache_dir=data/out/yahoo-cache` to reuse [parsed candidate lists](DATA.md#reuse-candidate-lists). The first run builds the cache. Later runs check the original files for changes.
+- Add `-reference` to run the scalar implementation for comparison. Both paths use the same fitting objectives, projection and stopping rules.
+- Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
+
 ## Tests and benchmarks
 
 The tests use Python 3.8 or later with only the standard library. Tests write their experiment outputs to temporary directories.
 
 | Command | What it checks |
 | --- | --- |
-| `make test` | [Fitting](tests/unit/fit.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph |
+| `make test` | [Fitting](tests/unit/fit.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) |
 | `make test-yahoo` | [Input checksums](data/in/yahoo/SHA256SUMS), all learned weight vectors, the two test results above and the [validation optima](tests/integration/test_yahoo.py) |
 | `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
+
+To reproduce the [Yahoo measurements](benchmark/README.md), run `python3 benchmark/yahoo.py --threads 10 --reps 5 --cache both --json yahoo.json` after `make`. The [full-precision comparison](benchmark/README.md#full-precision-comparison) checks every candidate score and target rank before rounding.
 
 To run all tests with CMake and CTest (3.20 or later), use a separate build directory.
 
@@ -86,7 +96,7 @@ For a shared library, add `-DBUILD_SHARED_LIBS=ON` to the configure command. Wit
 
 ## Working on the code
 
-The [method guide](docs/method.md) connects the paper's equations to [graph construction](src/sparse/model.c), [walks and scoring](src/diffusion/walk.c) and [optimization](src/optimization/fit.c). The library contains no file handling or thread scheduling. The [command-line layer](cli/) owns those tasks. New experiments can call the public API without adopting the Yahoo input format.
+The [method guide](docs/method.md) connects the paper's equations to [graph construction](src/sparse/model.c), [walks](src/diffusion/walk.c), [batched scoring](src/diffusion/batch.c) and [optimization](src/optimization/fit.c). The library contains no file handling or thread scheduling. The [command-line layer](cli/) owns those tasks. New experiments can call the public API without adopting the Yahoo input format.
 
 When changing the mathematics, add a small case with a known answer to the C tests and run the full Yahoo regression. When changing the API or packaging, build the [downstream example](docs/library.md#link-from-another-project) against a fresh installation.
 

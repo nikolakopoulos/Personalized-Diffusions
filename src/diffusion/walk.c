@@ -74,17 +74,21 @@ perdif_status perdif_walks(const perdif_model *model, perdif_items history,
     return traverse(model, history, candidates, k, NULL, walks);
 }
 
+int pd_valid_theta(size_t k, const double *theta) {
+    double total = 0;
+    for (size_t step = 0; step <= k; ++step) {
+        if (!isfinite(theta[step]) || theta[step] < 0)
+            return 0;
+        total += theta[step];
+    }
+    return fabs(total - 1.0) <= 1e-8;
+}
+
 perdif_status perdif_score(const perdif_model *model, perdif_items history,
                            size_t k, const double *theta, double *scores) {
     if (!valid_shape(model, history, k) || !theta || !scores)
         return PERDIF_INVALID_ARGUMENT;
-    double total = 0;
-    for (size_t step = 0; step <= k; ++step) {
-        if (!isfinite(theta[step]) || theta[step] < 0)
-            return PERDIF_INVALID_ARGUMENT;
-        total += theta[step];
-    }
-    if (fabs(total - 1.0) > 1e-8)
+    if (!pd_valid_theta(k, theta))
         return PERDIF_INVALID_ARGUMENT;
     return traverse(model, history, (perdif_items){0}, k, theta, scores);
 }
@@ -92,7 +96,7 @@ perdif_status perdif_score(const perdif_model *model, perdif_items history,
 // Convert step weights to continuation probabilities in chronological order.
 // Tail sums avoid subtracting nearly equal numbers. Earlier decisions cease
 // to affect the final distribution once a restart is certain.
-static void continuation(const double *theta, size_t k, double *mu) {
+void pd_continuation(const double *theta, size_t k, double *mu) {
     double tail = theta[k];
     for (size_t i = k; i > 0; --i) {
         double total = tail + theta[i - 1];
@@ -125,7 +129,7 @@ perdif_status perdif_fit(const perdif_model *model, perdif_items history,
         status = pd_optimize(candidates.count, k + 1, walks, strategy, loss, theta);
     free(walks);
     if (status == PERDIF_OK && mu)
-        continuation(theta, k, mu);
+        pd_continuation(theta, k, mu);
     return status;
 }
 

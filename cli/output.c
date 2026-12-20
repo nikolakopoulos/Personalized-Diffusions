@@ -17,7 +17,7 @@ typedef struct {
     FILE *file;
 } output_t;
 
-static void ensure_directory(const char *path) {
+void ensure_directory(const char *path) {
     char *copy = strdup(path);
     if (!copy)
         fail("Cannot allocate directory path");
@@ -148,6 +148,9 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
             data->train.count);
     fprintf(f, "max_walk\t%zu\ntop_n\t%d\nworkers\t%zu\nsave_vals\t%d\n", o->k, TOP_N, workers,
             o->save_scores);
+    write_text(f, "kernels", o->reference ? "reference" : "batch");
+    if (o->cache_dir)
+        write_text(f, "cache_dir", o->cache_dir);
     if (!o->selection) {
         write_text(f, "test_file", data->test_path);
         fprintf(f, "test_candidates\t%zu\nstrategy\t%s\nloss\t%s\n", data->test.count,

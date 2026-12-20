@@ -15,4 +15,14 @@ perdif_status pd_validate_fit(size_t n_candidates, size_t steps,
 perdif_status pd_optimize(size_t n_candidates, size_t steps, const double *walks,
                           perdif_strategy strategy, perdif_loss loss, double *theta);
 
+// Reuse the same dimensions, loss and strategy across a worker's users.
+// A workspace is mutable. Do not share it between simultaneous fits.
+typedef struct pd_fit_workspace pd_fit_workspace;
+perdif_status pd_fit_create(pd_fit_workspace **out, size_t n_candidates, size_t steps,
+                            perdif_strategy strategy, perdif_loss loss);
+void pd_fit_free(pd_fit_workspace *w);
+
+// Same input layout and output as pd_optimize. Does not retain either buffer.
+perdif_status pd_fit_run(pd_fit_workspace *w, const double *walks, double *theta);
+
 #endif
