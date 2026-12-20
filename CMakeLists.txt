@@ -1,0 +1,107 @@
+cmake_minimum_required(VERSION 3.18)
+project(PerDif VERSION 1.0.0 LANGUAGES C)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+include(CTest)
+
+option(PERDIF_BUILD_CLI "Build the two command-line programs" ON)
+option(PERDIF_BUILD_EXAMPLES "Build the in-memory C example" ON)
+option(PERDIF_BUILD_BENCHMARKS "Build the synthetic benchmark" OFF)
+
+option(PERDIF_TEST_YAHOO "Run the complete Yahoo regression in CTest" OFF)
+
+include(cmake/PerDifCBLAS.cmake)
+add_library(perdif src/sparse/model.c src/diffusion/walk.c src/optimization/fit.c)
+add_library(PerDif::perdif ALIAS perdif)
+set_target_properties(perdif PROPERTIES
+  VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
+  C_VISIBILITY_PRESET hidden C_EXTENSIONS OFF)
+target_compile_features(perdif PRIVATE c_std_11)
+target_include_directories(perdif
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE src)
+target_link_libraries(perdif PRIVATE PerDif::CBLAS m)
+
+if(PERDIF_BUILD_CLI)
+  find_package(Threads REQUIRED)
+  add_library(perdif_cli STATIC cli/args.c cli/input.c cli/output.c cli/run.c)
+  target_compile_definitions(perdif_cli PRIVATE _POSIX_C_SOURCE=200809L
+    $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
+  target_compile_features(perdif_cli PUBLIC c_std_11)
+  target_link_libraries(perdif_cli PUBLIC PerDif::perdif PRIVATE Threads::Threads)
+  foreach(tool IN ITEMS learn mselect)
+    add_executable(perdif_${tool} cli/${tool}.c)
+    target_link_libraries(perdif_${tool} PRIVATE perdif_cli)
+    if(APPLE)
+      set_target_properties(perdif_${tool} PROPERTIES
+        INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
+    elseif(UNIX)
+      set_target_properties(perdif_${tool} PROPERTIES
+        INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    install(TARGETS perdif_${tool} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endforeach()
+endif()
+
+if(PERDIF_BUILD_EXAMPLES)
+  add_executable(perdif_example examples/quickstart.c)
+  target_compile_features(perdif_example PRIVATE c_std_11)
+  target_link_libraries(perdif_example PRIVATE PerDif::perdif)
+endif()
+
+if(PERDIF_BUILD_BENCHMARKS)
+  add_executable(perdif_benchmark benchmark/benchmark.c)
+  target_compile_features(perdif_benchmark PRIVATE c_std_11)
+  target_compile_definitions(perdif_benchmark PRIVATE _POSIX_C_SOURCE=200809L)
+  target_link_libraries(perdif_benchmark PRIVATE PerDif::perdif m)
+endif()
+
+if(BUILD_TESTING)
+  # Compile the private optimizer here to test it without exporting its symbols.
+  add_executable(test_fit tests/unit/fit.c src/optimization/fit.c)
+  target_include_directories(test_fit PRIVATE include src)
+  target_compile_features(test_fit PRIVATE c_std_11)
+  target_link_libraries(test_fit PRIVATE PerDif::CBLAS m)
+  add_test(NAME optimizer COMMAND test_fit)
+
+  add_executable(test_api tests/unit/api.c)
+  target_compile_features(test_api PRIVATE c_std_11)
+  target_link_libraries(test_api PRIVATE PerDif::perdif m)
+  add_test(NAME public_api COMMAND test_api)
+  if(PERDIF_BUILD_EXAMPLES)
+    add_test(NAME example COMMAND perdif_example)
+  endif()
+  if(PERDIF_BUILD_CLI)
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    set(integration_tests cli)
+    if(PERDIF_TEST_YAHOO)
+      list(APPEND integration_tests yahoo)
+    endif()
+    foreach(suite IN LISTS integration_tests)
+      add_test(NAME ${suite} COMMAND ${CMAKE_COMMAND} -E env
+        "PERDIF_BIN_DIR=$<TARGET_FILE_DIR:perdif_learn>" "OPENBLAS_NUM_THREADS=1"
+        "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_${suite}.py")
+    endforeach()
+  endif()
+endif()
+
+install(TARGETS perdif EXPORT PerDifTargets
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES include/perdif/perdif.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/perdif)
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/PerDif)
+
+set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/PerDif")
+set(PERDIF_STATIC ON)
+if(BUILD_SHARED_LIBS)
+  set(PERDIF_STATIC OFF)
+endif()
+configure_package_config_file(cmake/PerDifConfig.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/PerDifConfig.cmake" INSTALL_DESTINATION "${config_dir}")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/PerDifConfigVersion.cmake"
+  COMPATIBILITY SameMajorVersion)
+install(EXPORT PerDifTargets NAMESPACE PerDif:: DESTINATION "${config_dir}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/PerDifConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/PerDifConfigVersion.cmake"
+              cmake/PerDifCBLAS.cmake DESTINATION "${config_dir}")

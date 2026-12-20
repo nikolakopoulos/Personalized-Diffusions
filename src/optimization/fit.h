@@ -1,0 +1,18 @@
+#ifndef PD_OPTIMIZATION_FIT_H
+#define PD_OPTIMIZATION_FIT_H
+
+#include <stddef.h>
+#include <perdif/perdif.h>
+
+// Check BLAS dimensions and workspace sizes before computing any walks.
+perdif_status pd_validate_fit(size_t n_candidates, size_t steps,
+                              perdif_strategy strategy, perdif_loss loss);
+
+// Fit one user's step weights. walks[k * n_candidates + c] holds the
+// probability of candidate c at step k, including step zero. Candidate 0
+// is the target. Both dimensions must be in [2, INT_MAX]. The caller owns
+// all buffers and provides space for steps = K + 1 weights in theta.
+perdif_status pd_optimize(size_t n_candidates, size_t steps, const double *walks,
+                          perdif_strategy strategy, perdif_loss loss, double *theta);
+
+#endif

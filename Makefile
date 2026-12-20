@@ -1,40 +1,56 @@
-# Makefile
+# Standalone build for existing experiments. Use CMake for installation.
+CC ?= cc
+CFLAGS ?= -O3 -Wall -Wextra
+CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L
+ifeq ($(shell uname -s),Darwin)
+CPPFLAGS += -D_DARWIN_C_SOURCE -DACCELERATE_NEW_LAPACK
+BLAS_LIBS ?= -framework Accelerate
+else
+BLAS_LIBS ?= -lopenblas
+endif
+LDLIBS += $(BLAS_LIBS) -lm -pthread
 
-IDIR = include
-CC = gcc
-# CFLAGS = -I$(IDIR) -O -lblas -O3 -lpthread -lm -Wall -g -ffast-math -fopenmp
-CFLAGS = -I$(IDIR) -O -lmkl_rt -O3 -lpthread -lm -Wall -g -ffast-math -fopenmp
+LIB = obj/src/sparse/model.o obj/src/diffusion/walk.o obj/src/optimization/fit.o
+CLI = obj/cli/args.o obj/cli/input.o obj/cli/output.o obj/cli/run.o
+PROGRAMS = perdif_learn perdif_mselect
+.PHONY: all clean test test-yahoo example benchmark
+all: $(PROGRAMS)
 
-SDIR = src
-ODIR = obj
+libperdif.a: $(LIB)
+	$(AR) rcs $@ $^
 
-_SOURCES = perdif_learn.c rec_IO.c csr_handling.c rec_mem.c perdif_train.c perdif_predict.c rec_graph_gen.c rec_metrics.c perdif_mthreads.c perdif_fit.c
-SOURCES = $(patsubst %,$(SDIR)/%,$(_SOURCES))
+$(PROGRAMS): perdif_%: obj/cli/%.o $(CLI) libperdif.a
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-_SOURCES2 = perdif_mselect.c rec_IO.c csr_handling.c rec_mem.c perdif_train.c perdif_predict.c rec_graph_gen.c rec_metrics.c perdif_mthreads.c perdif_fit.c
-SOURCES2 = $(patsubst %,$(SDIR)/%,$(_SOURCES2))
+obj/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -pthread -MMD -MP -c $< -o $@
 
-_OBJECTS = $(_SOURCES:.c=.o)
-OBJECTS = $(patsubst %,$(ODIR)/%,$(_OBJECTS))
+obj/fit_test: obj/tests/unit/fit.o obj/src/optimization/fit.o
+obj/api_test: obj/tests/unit/api.o libperdif.a
+obj/quickstart: obj/examples/quickstart.o libperdif.a
+obj/benchmark_run: obj/benchmark/benchmark.o libperdif.a
+obj/fit_test obj/api_test obj/quickstart obj/benchmark_run:
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-_OBJECTS2 = $(_SOURCES2:.c=.o)
-OBJECTS2 = $(patsubst %,$(ODIR)/%,$(_OBJECTS2))
+test: all obj/fit_test obj/api_test obj/quickstart
+	./obj/fit_test
+	./obj/api_test
+	./obj/quickstart
+	python3 tests/integration/test_cli.py
 
-_DEPS =  rec_defs.h  rec_IO.h csr_handling.h rec_mem.h perdif_train.h perdif_predict.h rec_graph_gen.h rec_metrics.h perdif_mthreads.h perdif_fit.h
-DEPS = $(patsubst %,$(IDIR)/%,$(_DEPS))
+test-yahoo: all
+	OPENBLAS_NUM_THREADS=1 python3 tests/integration/test_yahoo.py
 
-all: perdif_learn perdif_mselect
+example: obj/quickstart
+	./obj/quickstart
 
-$(ODIR)/%.o: $(SDIR)/%.c $(DEPS)
-	$(CC) -c -o $@ $< $(CFLAGS)
-
-perdif_learn: $(OBJECTS)
-	$(CC) -o $@ $^ $(CFLAGS)
-
-perdif_mselect:$(OBJECTS2)
-	$(CC) -o $@ $^ $(CFLAGS)
-
-.PHONY: clean
+benchmark: obj/benchmark_run
+	./obj/benchmark_run
 
 clean:
-	rm -f $(ODIR)/*.o
+	rm -f obj/src/*/*.[od] obj/cli/*.[od] obj/tests/unit/*.[od] obj/examples/*.[od] obj/benchmark/*.[od]
+	rm -f obj/fit_test obj/api_test obj/quickstart obj/benchmark_run
+	rm -f libperdif.a $(PROGRAMS)
+
+-include $(wildcard obj/*/*.d obj/*/*/*.d)

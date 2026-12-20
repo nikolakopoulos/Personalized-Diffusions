@@ -1,0 +1,58 @@
+#ifndef PERDIF_CLI_H
+#define PERDIF_CLI_H
+
+#include <perdif/perdif.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The CLI follows the evaluation protocol of the original Yahoo example.
+enum { TOP_N = 10, VALIDATION_STEP = 6 };
+
+typedef struct {
+    char *input_dir;
+    char *output_dir;
+    char *legacy_test;
+    const char *strategy_name;
+    perdif_strategy strategy;
+    perdif_loss loss;
+    size_t k, user_threads, total_threads;
+    bool selection, save_scores;
+} options_t;
+
+typedef struct {
+    char *name;
+    perdif_model *model;
+} item_model_t;
+
+typedef struct {
+    uint64_t *offsets, *items;
+    size_t count;          // One target and count - 1 negatives per user.
+    uint64_t **candidates; // Indexed by user, then by candidate.
+} split_t;
+
+typedef struct {
+    item_model_t *models;
+    size_t n_models, n_items, n_users;
+    split_t train, test;
+    char *test_path;
+} dataset_t;
+
+typedef struct {
+    double *theta, *mu, *scores;
+    perdif_metrics *metrics; // Per test user or per validation step.
+} result_t;
+
+int run_command(int argc, char **argv, bool selection);
+options_t parse_options(int argc, char **argv, bool selection);
+dataset_t load_dataset(const options_t *options);
+void free_dataset(dataset_t *data);
+void write_results(const options_t *options, const dataset_t *data, const result_t *results,
+                   size_t workers);
+
+_Noreturn void fail(const char *format, ...);
+void *allocate(size_t count, size_t size);
+size_t product(size_t rows, size_t columns);
+char *join_path(const char *dir, const char *name, const char *suffix);
+
+#endif
