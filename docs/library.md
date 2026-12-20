@@ -1,0 +1,67 @@
+# Using libperdif
+
+The [public C header](../include/perdif/perdif.h) defines the API and memory ownership rules. The [four-item example](../examples/quickstart.c) is a complete program with no dataset, Python or command-line dependency.
+
+## Install locally
+
+Use CMake 3.18 or later and a C11 compiler. The library uses Accelerate on macOS or OpenBLAS on Linux. Install the OpenBLAS development headers and library on Linux. This build includes only the library and public header, license and CMake package files.
+
+```sh
+cmake -S . -B build-lib -DCMAKE_BUILD_TYPE=Release \
+  -DPERDIF_BUILD_CLI=OFF -DPERDIF_BUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF
+cmake --build build-lib --parallel
+cmake --install build-lib --prefix "$PWD/build-lib/prefix"
+```
+
+The default is a static library. For a shared library add `-DBUILD_SHARED_LIBS=ON` when configuring. On Linux, set `PERDIF_CBLAS_INCLUDE_DIR` and `PERDIF_CBLAS_LIBRARY` to the directory containing `cblas.h` and the library file if they are outside normal search paths. A static consumer also needs the development dependency.
+
+## Link from another project
+
+Use the exported target to carry include paths and link requirements.
+
+```cmake
+cmake_minimum_required(VERSION 3.18)
+project(MyRecommender LANGUAGES C)
+find_package(PerDif 1 CONFIG REQUIRED)
+add_executable(recommend main.c)
+target_compile_features(recommend PRIVATE c_std_11)
+target_link_libraries(recommend PRIVATE PerDif::perdif)
+```
+
+To exercise this arrangement with the [downstream test project](../tests/consumer/CMakeLists.txt), run the following from the repository root.
+
+```sh
+cmake -S tests/consumer -B build-consumer -DCMAKE_PREFIX_PATH="$PWD/build-lib/prefix"
+cmake --build build-consumer
+./build-consumer/consumer
+```
+
+The example's graph is a four-item cycle. The first step lands on the validation target. After adding that target to the history, one of the two remaining items is reachable in a single step.
+
+```text
+Weights for lengths 0, 1, 2: 0.00 1.00 0.00
+Unseen items: 2 (0.50), 3 (0.00)
+```
+
+## API contract
+
+Use `#include <perdif/perdif.h>`. All C indices are **zero-based**. The [command-line text files](../DATA.md) use one-based input IDs. For a model with *m* nodes, *r* candidates and maximum walk length *K*, supply these buffers.
+
+| Call | Input | Output |
+| --- | --- | --- |
+| `perdif_model_create` | *m + 1* CSR offsets, destination IDs and weights | An owned, immutable copy of the normalized graph |
+| `perdif_walks` | History and ordered candidates | *(K + 1) × r* doubles in step-major order |
+| `perdif_fit` | History, target followed by negatives, strategy and loss | *K + 1* doubles for theta and optionally *K* for mu |
+| `perdif_score` | Scoring history and theta | *m* doubles in item order, including seen items |
+| `perdif_evaluate` | Candidate scores with the target first, cutoff | One `perdif_metrics` with the contributions for this user |
+| `perdif_model_free` | A model or `NULL` | Releases all storage owned by the model |
+
+Keep a model alive until every call using it has returned. The library holds no references to the input arrays after construction. Parallel callers may use the same model with their own output buffers. Each call allocates its own scratch space. Check returned status values before using outputs. `perdif_strerror` returns a static diagnostic string. Error paths return control to the caller without writing files or terminating the host process.
+
+Use distinct item IDs for a nonempty history. For fitting, none of the candidates can have appeared in that history. For scoring, theta must contain finite nonnegative entries with a sum within `1e-8` of one. Filter seen IDs before sorting the unseen scores. To compute a held-out metric, gather scores in candidate order before calling `perdif_evaluate`.
+
+### Optional joint user–item walk
+
+`perdif_model_bipartite` builds a separate graph from an existing item model, one history per user and a crossing probability. It places the *n* users before the *m* items. Start a walk from the singleton user ID and add *n* to each item ID when gathering candidates. The item scores occupy indices *n* through *n + m − 1*. Isolated nodes keep the mass that would have crossed. Free both models independently.
+
+The Yahoo commands use only the item graph. The [joint-graph unit test](../tests/unit/api.c) verifies probability conservation on both types of nodes.

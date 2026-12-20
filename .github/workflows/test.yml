@@ -1,0 +1,55 @@
+name: PerDif
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+env:
+  OPENBLAS_NUM_THREADS: 1
+  VECLIB_MAXIMUM_THREADS: 1
+
+jobs:
+  cmake:
+    name: ${{ matrix.os }} / shared=${{ matrix.shared }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        shared: ['ON', 'OFF']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenBLAS
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+      - name: Build library, examples and commands
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DPERDIF_BUILD_BENCHMARKS=ON \
+            -DPERDIF_TEST_YAHOO=${{ matrix.shared }} -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic"
+          cmake --build build --parallel 2
+      - name: Test and check the synthetic workload
+        run: |
+          ctest --test-dir build --output-on-failure
+          ./build/perdif_benchmark 128 8 16 3
+      - name: Verify a relocated installation from a separate CMake project
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/initial"
+          mv "$RUNNER_TEMP/initial" "$RUNNER_TEMP/perdif"
+          "$RUNNER_TEMP/perdif/bin/perdif_learn" -help
+          cmake -S tests/consumer -B build-consumer -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/perdif"
+          cmake --build build-consumer
+          ctest --test-dir build-consumer --output-on-failure
+
+  make:
+    name: Make / sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+      - name: Check C code with address and undefined behavior sanitizers
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          make -j2 test CC=clang \
+            CFLAGS="-O1 -g -Wall -Wextra -Wpedantic -fno-omit-frame-pointer -fsanitize=address,undefined" \
+            LDFLAGS="-fsanitize=address,undefined"

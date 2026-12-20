@@ -1,0 +1,204 @@
+"""End-to-end tests for both PerDif commands. Only Python's stdlib is needed."""
+import csv
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = Path(os.environ.get("PERDIF_BIN_DIR", ROOT)).resolve()
+# Directed cycle 1 -> 2 -> ... -> 6 -> 1, with a shortcut from 2 to 4.
+MODEL = "2 1\n3 0.75 4 0.25\n4 1\n5 1\n6 1\n1 1"
+
+
+def matrix(path):
+    return [list(map(float, row.split())) for row in path.read_text().splitlines()]
+
+
+class PerDif(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data = self.root / "data/in/toy"
+        self.out = self.root / "data/out/toy"
+        self.params = self.out / "model_parameters"
+        self.pred = self.out / "predictions"
+        for folder in ("selected_item_models", "CV_item_models"):
+            models = self.data / folder
+            models.mkdir(parents=True)
+            (models / "cycle.model").write_text(MODEL)
+        (self.data / "R.csr").write_text("1 1\n4 1\n4 1")
+        (self.data / "R_full.csr").write_text("1 1 2 1\n4 1 5 1\n4 1 6 1\n")
+        (self.data / "CV.csr").write_text("1 2 2 5 3 6\n1 4 2 1 3 1\n1 5 2 2 3 2")
+        (self.data / "TestSet.csr").write_text("1 3 2 6 3 2\n1 4 2 1 3 1\n1 5 2 2 3 3")
+
+    def command(self, program, *args, success=True):
+        run = subprocess.run(
+            [BIN / ("perdif_" + program), "-dataset=toy", *args],
+            cwd=self.root, capture_output=True, text=True, timeout=30,
+        )
+        if success:
+            self.assertEqual(run.returncode, 0, run.stderr)
+        else:
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertTrue(run.stderr)
+        return run.stdout
+
+    def metadata(self, path):
+        with path.open() as f:
+            rows = csv.DictReader(f, delimiter="\t")
+            return {row["key"]: row["value"] for row in rows}
+
+    def test_known_walk_lengths_and_scores(self):
+        text = self.command("learn", "-max_walk=3", "-save_vals", "-usr_threads=20")
+        # Users 1 and 2 reach their target at the first step, user 3 at the second.
+        self.assertEqual(matrix(self.params / "cycle.model.theta"),
+                         [[0, 1, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]])
+        self.assertEqual(matrix(self.params / "cycle.model.mu"),
+                         [[0, 0, 1], [0, 0, 1], [0, 1, 1]])
+        self.assertEqual(matrix(self.pred / "w0.pred"),
+                         [[0.375, 0.125, 0], [0.5, 0, 0], [0.5, 0, 0]])
+        self.assertIn("HR=1.0000  ARHR=1.0000  NDCG=1.0000", text)
+
+        run = self.metadata(self.out / "learn.tsv")
+        self.assertEqual(run["workers"], "3")
+        self.assertEqual(run["strategy"], "single-best")
+        self.assertEqual(run["model_0"], "cycle.model")
+        self.assertEqual(run["save_vals"], "1")
+
+    def test_explicit_paths_and_isolated_runs(self):
+        dataset = self.data.rename(self.root / "read only")
+        first = self.root / "runs" / "experiment 1"
+        second = self.root / "runs" / "experiment 2"
+        snapshot = {p: p.read_bytes() for p in dataset.rglob("*") if p.is_file()}
+        self.command("learn", f"-input_dir={dataset}", f"-output_dir={first}",
+                     "-strategy=free", "-max_walk=2", "-bpr_fit")
+        self.command("learn", f"--input_dir={dataset}", f"--output_dir={second}",
+                     "-strategy=dictionary", "-max_walk=4")
+        self.assertFalse(self.out.exists())
+        self.assertEqual(snapshot,
+                         {p: p.read_bytes() for p in dataset.rglob("*") if p.is_file()})
+        one = self.metadata(first / "learn.tsv")
+        two = self.metadata(second / "learn.tsv")
+        self.assertEqual(one["test_file"], str(dataset / "TestSet.csr"))
+        self.assertEqual(one["strategy"], "free")
+        self.assertEqual(one["loss"], "pairwise")
+        self.assertEqual(two["strategy"], "dictionary")
+        for path, width in ((first, 3), (second, 5)):
+            theta = matrix(path / "model_parameters/cycle.model.theta")
+            self.assertEqual(len(theta[0]), width)
+
+    def test_legacy_test_path(self):
+        self.out.mkdir(parents=True)
+        legacy = self.out / "TestSet.csr"
+        (self.data / "TestSet.csr").rename(legacy)
+        self.command("learn", "-max_walk=3")
+        self.assertEqual(self.metadata(self.out / "learn.tsv")["test_file"],
+                         "data/out/toy/TestSet.csr")
+        # Never borrow an unrelated test file for an explicit input path.
+        self.command("learn", f"-input_dir={self.data}", success=False)
+        (self.data / "TestSet.csr").write_bytes(legacy.read_bytes())
+        legacy.write_text("broken")
+        self.command("learn", "-max_walk=3")
+
+    def test_strategies_and_threads(self):
+        for strategy in ("single-best", "free", "dictionary", "ppr", "hk"):
+            for loss in ([], ["-bpr_fit"]):
+                with self.subTest(strategy=strategy, loss=loss):
+                    args = ["-strategy=" + strategy, "-max_walk=3", *loss]
+                    self.command("learn", "-usr_threads=2", *args)
+                    theta = matrix(self.params / "cycle.model.theta")
+                    self.assertEqual(len(theta), 3)
+                    for row in theta:
+                        self.assertEqual(len(row), 4)
+                        self.assertAlmostEqual(sum(row), 1.0, places=8)
+                        self.assertTrue(all(0 <= x <= 1 for x in row))
+                    for row in matrix(self.params / "cycle.model.mu"):
+                        self.assertEqual(len(row), 3)
+                        self.assertTrue(all(0 <= x <= 1 for x in row))
+                    self.command("learn", *args, "-usr_threads=1")
+                    self.assertEqual(theta, matrix(self.params / "cycle.model.theta"))
+
+    def test_selection_needs_no_test_data(self):
+        (self.data / "TestSet.csr").unlink()
+        for i in range(4):
+            (self.data / "CV_item_models" / f"copy {i}.model01").write_text(MODEL)
+        self.command("mselect", "-max_walk=6", "-num_threads=10", "-save_vals")
+        trends = list(self.params.glob("*.trend"))
+        self.assertEqual(len(trends), 5)
+        for path in trends:
+            lines = path.read_text().splitlines()
+            self.assertEqual(len(lines), 8)
+            # At step 1 the third user's target ties both negatives at zero.
+            self.assertAlmostEqual(float(lines[2].split()[1]), (1 + 1 + 1/3)/3, places=4)
+        self.assertEqual(len(list(self.out.glob("val_workspace/*_step_6.pred"))), 5)
+
+        meta = self.metadata(self.out / "mselect.tsv")
+        self.assertEqual(meta["validation_step"], "6")
+        self.assertEqual(meta["model_0"], "copy 0.model01")
+        self.assertEqual(meta["model_4"], "cycle.model")
+        before = {p: p.read_bytes() for p in trends}
+        self.command("mselect", "-max_walk=6", "-num_threads=1")
+        self.assertEqual(before, {p: p.read_bytes() for p in trends})
+
+    def test_uneven_user_blocks(self):
+        # First-step hits for odd users, ties with one negative for even users.
+        n = 1031
+        (self.data / "R.csr").write_text("4 1\n" * n)
+        targets = " ".join(f"{u} {5 if u % 2 else 6}" for u in range(1, n + 1))
+        negatives = " ".join(f"{u} 1" for u in range(1, n + 1))
+        (self.data / "CV.csr").write_text(f"{targets}\n{negatives}\n")
+        result = self.params / "cycle.model.trend"
+        self.command("mselect", "-usr_threads=7")
+        threaded = result.read_bytes()
+        mean_rr = ((n + 1) // 2 + (n // 2) / 2) / n
+        self.assertAlmostEqual(float(result.read_text().splitlines()[2].split()[1]),
+                               mean_rr, places=4)
+        self.command("mselect", "-usr_threads=1")
+        self.assertEqual(threaded, result.read_bytes())
+
+    def test_output_path_must_be_writable(self):
+        path = self.root / "file"
+        path.write_text("keep")
+        self.command("learn", f"-output_dir={path}", success=False)
+        self.assertEqual(path.read_text(), "keep")
+        self.command("mselect", "-output_dir=", success=False)
+
+    def test_empty_model_and_cutoff(self):
+        (self.data / "selected_item_models/cycle.model").write_text("\n" * 6)
+        # All unseen candidates tie at zero. Rank 11 is outside the cutoff.
+        (self.data / "TestSet.csr").write_text("1 3 2 6 3 2\n" + "1 4 2 1 3 1\n" * 10)
+        text = self.command("learn", "-strategy=free")
+        self.assertIn("HR=0.0000  ARHR=0.0000  NDCG=0.0000", text)
+        for row in matrix(self.params / "cycle.model.theta"):
+            self.assertTrue(all(math.isfinite(x) for x in row))
+
+    def test_bad_inputs(self):
+        for arg in ("-max_walk=0", "-max_walk=2xyz", "-usr_threads=-3", "-strategy=slow",
+                    "-dataset=missing", "-dataset=..", "extra"):
+            with self.subTest(arg=arg):
+                self.command("learn", arg, success=False)
+        self.command("mselect", "-max_walk=2", "-save_vals", success=False)
+        for value in ("1 1 2 1\n", "1 1 2 1 3 99\n", "1 1 2 1 2 1\n",
+                      "1 1 2 5 3 6\n", "1 4 2 5 3 6\n"):
+            (self.data / "CV.csr").write_text(value + "1 4 2 1 3 1\n")
+            self.command("mselect", success=False)
+        (self.data / "CV.csr").write_text("1 2 2 5 3 6\n1 4 2 1 3 1\n")
+        ratings = self.data / "R.csr"
+        for row in ("", "1 1 1 1", "9 1", "1"):
+            ratings.write_text(row + "\n4 1\n4 1")
+            self.command("mselect", success=False)
+        ratings.write_text("1 1\n4 1\n4 1")
+        model = self.data / "CV_item_models/cycle.model"
+        for value in ("", "1\n", "0 1\n", "2 1\n", "1 nan\n", "1 -1\n"):
+            model.write_text(value)
+            self.command("mselect", success=False)
+        model.unlink()
+        self.command("mselect", success=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

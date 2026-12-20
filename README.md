@@ -1,148 +1,108 @@
-# Personalized Diffusions for Recommendation
+# PerDif · Personalized Diffusions for Top-N Recommendation
 
-<p align="center">
-<img width="400px" src="https://nikolako.net/img/perdif.svg"/>
-</p>
+[Paper (PDF)](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf) · [RecSys 2019](https://doi.org/10.1145/3298689.3346985) · [Method](docs/method.md) · [C API](docs/library.md) · [Data formats](DATA.md) · [Benchmarks](benchmark/README.md) · [Cite](#citation)
 
-Personalized Diffusions (PERDIF) is a random-walk-based top-N recommendation approach that combines the advantages of neighborhood- and graph-based collaborative filtering methods. It achieves state-of-the-art recommendation performance and has low computational requirements.
+How far should a recommender walk from a user's past interactions? PerDif learns a separate answer for each user. It starts with the items they have seen, walks on an item graph, and learns how much weight to put on each walk length.
 
-This package provides a C-based multi-threaded implementation of PERDIF that consists of a set of command-line programs. 
+Use **libperdif** to fit a user's diffusion and score a catalog in memory. The two threaded commands use the same library to run the [Yahoo experiment](#reproduce-the-yahoo-example) with the included item models.
 
+## Quick start
 
-## Citing
-If you use any part of this software in your research, please cite us using the
-following BibTex entry:
+Use a C11 compiler, GNU Make and CBLAS. On **macOS**, install the Xcode Command Line Tools if needed. The build uses Apple's Accelerate framework. On **Ubuntu or Debian**, run `sudo apt install build-essential libopenblas-dev`. The commands also use POSIX threads.
 
-```
-@inproceedings{PERDIF:2019,
- author = {Nikolakopoulos, Athanasios N. and Berberidis, Dimitris and Karypis, George and Giannakis, Georgios B.},
- title = {Personalized Diffusions for Top-n Recommendation},
- booktitle = {Proceedings of the 13th ACM Conference on Recommender Systems},
- series = {RecSys '19},
- year = {2019},
- isbn = {978-1-4503-6243-6},
- location = {Copenhagen, Denmark},
- pages = {260--268},
- numpages = {9},
- url = {http://doi.acm.org/10.1145/3298689.3346985},
- doi = {10.1145/3298689.3346985},
- acmid = {3346985},
- publisher = {ACM},
- address = {New York, NY, USA},
- keywords = {item models, random walks, top-n recommendation},
-} 
+From the repository root, try the [four-item example](examples/quickstart.c). It builds a directed cycle, fits the walk length on a validation target, adds that target to the history and ranks the remaining items. It reads no files.
+
+```sh
+make example
 ```
 
-
-##  Downloading PERDIF
-
-```bash
-git clone https://github.com/nikolakopoulos/Personalized-Diffusions.git
+```text
+Weights for lengths 0, 1, 2: 0.00 1.00 0.00
+Unseen items: 2 (0.50), 3 (0.00)
 ```
 
-## Building standalone PERDIF binary 
+In this graph a single step reaches the target, so the model assigns all the weight to length one. See the [C API guide](docs/library.md) to install a static or shared library and link it into your own project with `PerDif::perdif`. The [public header](include/perdif/perdif.h) documents array sizes, ownership and error handling.
 
-To build PERDIF you can follow the instructions below:
+## Reproduce the Yahoo example
 
-### Dependencies
+Build both commands, fit two strategies and run a separate validation search. Give each run its own directory. Reusing a directory replaces files with matching names.
 
-General dependencies for building perdif are: gcc, cmake, build-essential, MKL (for blas routines).
-For Ubuntu machines on which you have `sudo` privileges, we provided the `depmkl.sh` script that automates the process of obtaining and installing the dependencies, which can be used as follows:
-
-```bash
-bash depmkl.sh
-source ~/.bashrc 
-```
-
-For machines on which you do not have `sudo` privileges, you should download the MKL tarball from [Intel's website](https://software.intel.com/en-us/mkl) and then install it locally using the `install.sh` script they provide. After installing it you should add `your-path-to-intel/intel/mkl/bin/mklvars.sh intel64`in your bashrc and run `source ~/.bashrc`.
-
-
-### Building and installing PerDIF  
-
-In order to build PerDIF, run:
-
-```bash
+```sh
 make
+./perdif_learn -dataset=yahoo -strategy=free -max_walk=3 -output_dir=data/out/free-k3
+./perdif_learn -dataset=yahoo -strategy=dictionary -max_walk=3 -output_dir=data/out/dictionary-k3
+./perdif_mselect -dataset=yahoo -max_walk=10 -output_dir=data/out/validation
 ```
 
-## Getting started
+Each directory contains a run record (`learn.tsv` or `mselect.tsv`) with the configuration and model order. See the [data guide](DATA.md) for how to read the output matrices, supply your own data with `-input_dir` or use a legacy dataset.
 
-Here are some examples to quickly try out PERDIF on the sample datasets that we provide.
+The split has 7,307 users and 3,312 items. Each user has one held-out target and 999 sampled negatives in each evaluation set. The table shows test results for the included model and a maximum of three steps.
 
+| Strategy | HR@10 | ARHR@10 | NDCG@10 |
+| --- | ---: | ---: | ---: |
+| `free` | 0.5478 | 0.2871 | 0.3487 |
+| `dictionary` | 0.5529 | 0.2901 | 0.3521 |
 
-###  Command-line programs
-PERDIF can be used by running the following two command-line programs:
-- `perdif_learn`: for learning personalized diffusions for each user, and
-- `perdif_mselect`: for selecting the base item model as well as the number of random walk steps K.
+`perdif_mselect` evaluates each item model in `CV_item_models/` at lengths 1 through 10. With the supplied model, HR peaks at step 2 and both ARHR and NDCG peak at step 3. This is a **validation** search. It prints the winners and writes a trend file. It leaves the contents of `selected_item_models/` unchanged.
 
-For example: 
-```bash
-./perdif_learn -dataset=yahoo -strategy=free -max_walk=3
-```
-will fit the personalized diffusions using the PerDIF FREE variant, with number of steps = 3. 
-The learned diffusion coefficients and the corresponding parameters mu will be stored in the data/out/yahoo folder.
+HR is the fraction of targets in the top 10. ARHR averages reciprocal ranks, and NDCG discounts each hit by the logarithm of its rank plus one. A miss contributes zero to all three. Ties count against the target. These values describe the bundled split. Comparisons with [RecWalk](https://github.com/nikolakopoulos/RecWalk) require matching the candidate sets and item models first.
 
-```bash
-./perdif_learn -dataset=yahoo -strategy=dictionary -max_walk=3
-```
-fits a PerDIF PAR model, with number of maximum number of steps = 3. 
+## Choose a fitting strategy
 
-```bash
-./perdif_mselect -dataset=yahoo -max_walk=10
-```
-performs random walks on every item model listed in the folder in/yahoo/CV_item_models (item models should contain the string "model" in their name), and reports the model and the number of steps that yield the best recommendation accuracy in terms of HR, ARHR and NDCG. 
+For a maximum walk length of *K*, the model fits *K + 1* nonnegative weights that sum to one, including the starting distribution at step zero. The held-out candidates are unseen, so step zero contributes no score to them.
 
-For more information regarding available choices call the respective command line programs with the "-help" option.  For example 
+| `-strategy` | How the weights are chosen |
+| --- | --- |
+| `single-best` (default) | Put all the mass on the step with the smallest loss for this user. |
+| `free` | Optimize the step weights directly (PerDif Free). |
+| `dictionary` | Mix PageRank and heat-kernel profiles (PerDif Par). |
+| `ppr` | Mix only personalized PageRank profiles. |
+| `hk` | Mix only heat-kernel profiles. |
 
-```bash
- >> perdif_learn -help
+By default both tools use `-dataset=yahoo` and `-max_walk=5`. The learner uses squared error. Pass `-bpr_fit` to use the original pairwise squared-error objective. Add `-save_vals` to store candidate scores. Run either command with `-help` to list its options.
 
- Usage:
-   perdif_learn [options]
- 
- Options:
- 
-   -dataset=string
-      Specifies the dataset to be used.
-        The dataset name is assumed to correspond to the name of the dataset folder in data/in and data/out directories.
- 
-   -max_walk=int
-      Specifies that length of the personalized item exploration walks.
-      The default value is 6
- 
-   -strategy=string
-      Available options are:
-        single-best  -  Chooses for each user the Kth step that minimizes training error [default].
-        free         -  The PerDIF^Free model.
-        dictionary   -  The PerDIF^Par model.
-        hk           -  PerDIF^par using only Heat Kernel weights.
-        ppr          -  PerDIF^par using only Personalized PageRank weights.
- 
-   -bpr_fit
-      It fits the personalized diffusions using a BRP loss. Default is RMSE
- 
-   -usr_threads=int
-      Specifies the number of threads to be used for learning and evaluating the model.
-      The default value is maximum number of threads available on the machine.
- 
-   -help
-      Prints this message.
- 
- Example run: ./perdif_learn -dataset=yahoo -max_walk=3 -strategy=dictionary
+Use `-usr_threads=N` to split users across workers, or `-num_threads=N` to divide the worker budget across models and users. When OpenBLAS also starts its own workers, try `OPENBLAS_NUM_THREADS=1` to avoid oversubscribing the CPU.
+
+## Tests and benchmarks
+
+The tests use Python 3.8 or later with only the standard library. Tests write their experiment outputs to temporary directories.
+
+| Command | What it checks |
+| --- | --- |
+| `make test` | [Fitting](tests/unit/fit.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph |
+| `make test-yahoo` | [Input checksums](data/in/yahoo/SHA256SUMS), all learned weight vectors, the two test results above and the [validation optima](tests/integration/test_yahoo.py) |
+| `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
+
+To run all tests with CMake and CTest (3.20 or later), use a separate build directory.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DPERDIF_TEST_YAHOO=ON -DPERDIF_BUILD_BENCHMARKS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-## Credits & Contact Information
+For a shared library, add `-DBUILD_SHARED_LIBS=ON` to the configure command. With Make, use `BLAS_LIBS` to override the default link flags. `make clean` removes Make build products and keeps experiment outputs.
 
-This implementation of PERDIF was written by Dimitris Berberidis and Athanasios N. Nikolakopoulos.
+## Working on the code
 
-If you encounter any problems or have any suggestions, please contact Athanasios N. Nikolakopoulos at <a href="mailto:anikolak@umn.edu">anikolak@umn.edu</a>.
+The [method guide](docs/method.md) connects the paper's equations to [graph construction](src/sparse/model.c), [walks and scoring](src/diffusion/walk.c) and [optimization](src/optimization/fit.c). The library contains no file handling or thread scheduling. The [command-line layer](cli/) owns those tasks. New experiments can call the public API without adopting the Yahoo input format.
 
+When changing the mathematics, add a small case with a known answer to the C tests and run the full Yahoo regression. When changing the API or packaging, build the [downstream example](docs/library.md#link-from-another-project) against a fresh installation.
 
-## Copyright & License Notice
-Copyright 2019, Regents of the University of Minnesota
+## Citation
 
-Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at
+Athanasios N. Nikolakopoulos, Dimitris Berberidis, George Karypis and Georgios B. Giannakis. [Personalized Diffusions for Top-N Recommendation](https://doi.org/10.1145/3298689.3346985). RecSys 2019, pp. 260–268.
 
-http://www.apache.org/licenses/LICENSE-2.0
+```bibtex
+@inproceedings{PERDIF:2019,
+  author    = {Nikolakopoulos, Athanasios N. and Berberidis, Dimitris and Karypis, George and Giannakis, Georgios B.},
+  title     = {Personalized Diffusions for Top-{N} Recommendation},
+  booktitle = {Proceedings of the 13th ACM Conference on Recommender Systems},
+  year      = {2019},
+  pages     = {260--268},
+  doi       = {10.1145/3298689.3346985}
+}
+```
 
-Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+Original implementation by Dimitris Berberidis and Athanasios N. Nikolakopoulos. Copyright 2019, Regents of the University of Minnesota. [Apache License 2.0](LICENSE).

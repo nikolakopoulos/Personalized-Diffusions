@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use PerDif, please cite the RecSys 2019 paper."
+title: Personalized Diffusions for Recommendation
+type: software
+authors:
+  - family-names: Berberidis
+    given-names: Dimitris
+  - family-names: Nikolakopoulos
+    given-names: Athanasios N.
+repository-code: https://github.com/nikolakopoulos/Personalized-Diffusions
+license: Apache-2.0
+preferred-citation:
+  type: conference-paper
+  title: Personalized Diffusions for Top-N Recommendation
+  authors:
+    - family-names: Nikolakopoulos
+      given-names: Athanasios N.
+    - family-names: Berberidis
+      given-names: Dimitris
+    - family-names: Karypis
+      given-names: George
+    - family-names: Giannakis
+      given-names: Georgios B.
+  conference:
+    name: "Thirteenth ACM Conference on Recommender Systems (RecSys)"
+  year: 2019
+  start: 260
+  end: 268
+  doi: 10.1145/3298689.3346985

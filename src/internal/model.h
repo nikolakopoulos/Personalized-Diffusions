@@ -1,0 +1,16 @@
+#ifndef PD_MODEL_H
+#define PD_MODEL_H
+
+#include <perdif/perdif.h>
+
+// Outgoing CSR. The diagonal correction stays separate to avoid inserting
+// an extra edge into every row. The model never owns per-user scratch space.
+struct perdif_model {
+    size_t n;
+    uint64_t *offsets, *columns;
+    double *weights, *stay;
+};
+
+void pd_advance(const perdif_model *model, const double *x, double *y);
+
+#endif

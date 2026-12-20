@@ -1,0 +1,79 @@
+# Datasets and experiment outputs
+
+The command-line programs read plain text files. If you already have the histories and item model in memory, see the [C interface](include/perdif/perdif.h) and [standalone example](examples/quickstart.c). **Files use one-based IDs. The C API uses zero-based IDs.**
+
+## Run separate experiments
+
+From the repository root, build the commands with `make` and try two strategies on the same input. Each run gets its own folder so you can compare scores and weights afterwards.
+
+```sh
+./perdif_learn -input_dir=data/in/yahoo -output_dir=data/out/free-k3 -strategy=free -max_walk=3
+./perdif_learn -input_dir=data/in/yahoo -output_dir=data/out/dictionary-k3 -strategy=dictionary -max_walk=3
+```
+
+Both commands also accept `-dataset=NAME` (default `yahoo`). This shorthand reads `data/in/NAME/` and writes `data/out/NAME/`. The `-input_dir` and `-output_dir` flags override those paths independently, in any argument order. Each override points directly to a dataset or run directory. Relative paths start at the current working directory.
+
+## Inputs
+
+| Path | Contents | Used by |
+| --- | --- | --- |
+| `data/in/yahoo/R.csr` | Training histories, excluding validation and test targets | Both |
+| `data/in/yahoo/CV.csr` | Validation targets and negatives | Both |
+| `data/in/yahoo/CV_item_models/` | Candidate item models | `perdif_mselect` |
+| `data/in/yahoo/selected_item_models/` | Item models on which to learn personalized weights | `perdif_learn` |
+| `data/in/yahoo/R_full.csr` | Histories including validation interactions, excluding test targets | `perdif_learn` |
+| `data/in/yahoo/TestSet.csr` | Test targets and negatives | `perdif_learn` |
+
+For older datasets, move `TestSet.csr` from `data/out/NAME/` into `data/in/NAME/`. If the input copy is missing, `perdif_learn -dataset=NAME` can still read the old location and prints a warning. An explicit `-input_dir` disables that fallback.
+
+These are text files without headers. Each row contains whitespace-separated pairs. Keep item and user IDs consistent across all files. The meaning of each pair depends on the file.
+
+### User histories
+
+One row per user in ID order. Each pair is an item ID followed by a weight. PerDif treats every listed item as an interaction and ignores its weight. Use `1` for implicit feedback, omit missing interactions, and list each item only once. Each user needs at least one interaction.
+
+```text
+1 1 3 1
+2 1
+```
+
+User 1 has seen items 1 and 3. User 2 has seen item 2.
+
+### Validation and test candidates
+
+Each pair is a **user ID followed by an item ID**. Every row lists all users in ascending order. The first row contains one target per user. Each subsequent row supplies one negative per user. Include at least one negative and never reuse the target as a negative. Keep candidates outside the corresponding history (`R.csr` for validation, `R_full.csr` for testing).
+
+```text
+1 2 2 3
+1 4 2 1
+1 5 2 4
+```
+
+User 1's target is item 2, competing against items 4 and 5. User 2's target is item 3, competing against items 1 and 4. Repeated negatives count multiple times.
+
+### Item models
+
+Use one file per model with `.model` anywhere in its name. PerDif reads nonhidden matching files in lexicographic order. All models in a directory must have the same number of items.
+
+Row *i* contains pairs of destination item ID and nonnegative weight for outgoing edges from item *i*. Include a line for every item. Use a blank line for an item with no outgoing edges. For example, `2 0.75 4 0.25` on the first line gives item 1 edges to items 2 and 4.
+
+Supply the unnormalized weights. PerDif divides by the largest row sum and assigns the remaining mass to self-loops. Build these models from the training data, keeping the held-out targets out of the model.
+
+For a complete six-item example with expected predictions, see [the command-line tests](tests/integration/test_cli.py).
+
+## Outputs
+
+Both programs create their output directory and its subdirectories as needed. Each completed run writes a two-column metadata file, `learn.tsv` or `mselect.tsv`. It records the input path, dimensions, candidate counts, maximum walk length, evaluation cutoff, worker count, score-saving option and model order. The learner also records the test path, strategy and loss. Paths and names escape backslashes, tabs and line breaks as `\\`, `\t`, `\r` and `\n`.
+
+In the following table, `<model>` is the entire input model filename. Parameter and score matrices contain one row per user in input order, without a header.
+
+| File | Contents |
+| --- | --- |
+| `model_parameters/<model>.theta` | Diffusion weights for lengths 0 through *K*, in ascending order. |
+| `model_parameters/<model>.mu` | The *K* continuation probabilities in the walk's time order. An unreachable step has probability zero by convention. |
+| `model_parameters/<model>.trend` | Validation HR, ARHR and NDCG by step. The first numeric row is a zero placeholder for step 0. Model selection considers steps 1 through *K*. |
+| `predictions/<model>.results` | Test metrics for each **zero-based** user index, followed by the mean. |
+| `predictions/w0.pred` | With `perdif_learn -save_vals`, the test target score followed by negative scores in candidate file order. |
+| `val_workspace/w0_step_6.pred` | With `perdif_mselect -save_vals`, validation scores at step 6. Set `-max_walk=6` or higher. |
+
+The `w0`, `w1`, … prefixes index the sorted model filenames, starting at zero. Each run replaces files with matching names. Use a fresh `-output_dir` for every configuration you want to keep.

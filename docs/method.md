@@ -1,0 +1,75 @@
+# From the paper to the implementation
+
+The equation numbers below refer to [Personalized Diffusions for Top-N Recommendation, RecSys 2019](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf#page=2). The paper denotes the vector of walk weights by $\phi_u$. The code and output files call it `theta`. The maximum walk length $K$ is a count of transitions, so there are $K+1$ weights and $K$ continuation probabilities.
+
+| Operation | Mathematical object | Implementation |
+| --- | --- | --- |
+| Turn outgoing item weights into probabilities | Transition matrix $P$ | [`perdif_model_create`](../src/sparse/model.c) |
+| Run a walk and gather the validation scores | $S_u E_u$ in Theorem 2.1 | [`perdif_walks`](../src/diffusion/walk.c) |
+| Fit each user's weights | Equations 15 and 16 | [`pd_optimize`](../src/optimization/fit.c) |
+| Build the diffusion profiles | Equations 17–19 | [`profiles`](../src/optimization/fit.c) |
+| Recover the continuation probabilities | Equation 14 | [`continuation`](../src/diffusion/walk.c) |
+| Score all items | Equation 6, expanded using Theorem 2.1 | [`perdif_score`](../src/diffusion/walk.c) |
+
+## 1. Prepare an item model
+
+Let $W$ be a nonnegative square matrix. Row $i$ describes edges **from** item $i$. The CLI reads a precomputed item model. Training that model is a separate step. With $d$ the largest row sum, the library constructs
+
+$$
+P = W/d + \operatorname{diag}(\mathbf{1} - W\mathbf{1}/d).
+$$
+
+Each row sums to one. A row whose total weight is half of $d$ keeps an extra 0.5 of its probability on the current item. If $d=0$, use $P=I$. Internally, the diagonal correction is a separate vector and the remaining edges stay in outgoing compressed sparse row (CSR) order.
+
+## 2. Gather walk probabilities
+
+Let $p_0$ be uniform on the distinct items in a user's history. Propagate a column vector by $p_{k+1}=P^\top p_k$. This is the transpose convention for the row vectors used in the paper. For the ordered candidates $c_0,\ldots,c_{r-1}$, put
+
+$$
+A_{ik} = p_k[c_i], \qquad i=0,\ldots,r-1, \quad k=0,\ldots,K.
+$$
+
+The first candidate is the held-out positive. The remaining candidates are sampled negatives. All must be unseen in the history used for fitting. The C API stores `walks[k * r + i]`, so the layout of the returned buffer is $A^\top$. The first row of that buffer is zero for held-out candidates. Keeping it makes the meaning of step zero explicit.
+
+## 3. Fit one user
+
+The default target is $y=(1,0,\ldots,0)^\top$. The paper uses strictly positive weights in Theorem 2.1 and Equation 15. The Free solver projects onto the closed simplex, allowing zero weights during projection, then applies the small floor described below. The objective on the closed simplex is
+
+$$
+\min_{\theta \ge 0,\; \mathbf{1}^\top \theta=1} \lVert A\theta-y\rVert_2^2.
+$$
+
+The single-best strategy evaluates this objective only at the vertices of the simplex. Ties go to the shortest length, including zero when no candidate is reachable.
+
+For PerDif Par, collect normalized column profiles in $B$ (the transpose of the paper's dictionary). Fit simplex weights $x$ using $AB$ in place of $A$, then set $\theta=Bx$. The original implementation's finite grids use $j=0,\ldots,14$.
+
+| Family | Unnormalized entry at step $k$ | Parameter |
+| --- | --- | --- |
+| Personalized PageRank | $(1-a_j)a_j^k$ | $a_j = 0.01 + j/17$ |
+| Heat kernel | $t_j^k/k!$ | $t_j = 1 + 10j/17$ |
+
+Each profile sums to one after truncation and normalization. The factor $e^{-t_j}$ cancels in the heat-kernel normalization. The `dictionary` strategy uses all 30 columns. The `ppr` and `hk` strategies use the corresponding 15.
+
+**Solver details.** For a design matrix $X$, projected gradient descent starts uniformly and uses step size $0.95/\lVert X^\top X\rVert_F$. It stops at a maximum coordinate change of $10^{-6}$ or after 10,000 iterations. Zero curvature keeps the uniform solution. The numerical solver assigns $10^{-10}$ to inactive coefficients after projection and renormalizes, retaining the original implementation's convention.
+
+**Alternative loss.** The historical `-bpr_fit` flag selects a pairwise squared-error objective. It retains the positive row, replaces each negative row by positive minus negative, and sets every target to one. This option uses squared residuals throughout. The [optimizer tests](../tests/unit/fit.c) include analytic optima for both losses.
+
+## 4. Interpret and apply the weights
+
+Let $T_j = \sum_{k=j}^K \theta_k$. The continuation probability at chronological step $K-j+1$ is $T_j/T_{j-1}$ for $j=1,\ldots,K$. The code accumulates from the tail to avoid cancellation. A zero denominator means this choice cannot affect the final distribution, so the library records zero.
+
+For example, $\theta=(0.2,0.3,0.5)$ gives $\mu=(0.625,0.8)$. The final step restarts with probability 0.2. Continuing only on the final step has probability $0.8(1-0.625)=0.3$. Continuing on both steps has probability $0.8\cdot0.625=0.5$.
+
+To test, add the validation interaction back into the history, initialize $p_0$ again and return
+
+$$
+s = \sum_{k=0}^K \theta_k p_k .
+$$
+
+The scoring call returns one value per item. It streams the weighted sum using two working vectors. With $m$ items and $e$ stored edges, a full walk takes $O(K(m+e))$ time and $O(m)$ scratch space. Fitting additionally retains $r(K+1)$ candidate probabilities and the optimizer's design and Gram matrices.
+
+## 5. Evaluate recommendations
+
+The CLI evaluates one target against 999 sampled negatives on Yahoo. A target's rank is one plus the number of negatives scoring at least as high. At rank $q\le 10$ the contributions are $1$, $1/q$ and $1/\log_2(1+q)$ for HR, ARHR and NDCG. Misses contribute zero. The CLI averages over users.
+
+The [model selection command](../cli/run.c) evaluates each fixed positive walk length on validation data before per-user fitting. It records a separate optimum for each metric. The [full regression test](../tests/integration/test_yahoo.py) checks these choices and the held-out metrics for Free and Par.

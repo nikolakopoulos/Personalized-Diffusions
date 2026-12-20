@@ -1,7 +1,13 @@
+/build*/
+/obj/
+/libperdif.a
+/perdif_learn
+/perdif_mselect
+/data/out/
 *.o
 *.mu
 *.theta
 *.trend
 *.results
-perdif_learn 
-perdif_mselect 
+*.pred
+.DS_Store
