@@ -1,17 +1,17 @@
 cmake_minimum_required(VERSION 3.18)
-project(PerDif VERSION 1.0.0 LANGUAGES C)
+project(PerDif VERSION 1.1.0 LANGUAGES C)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
 
 option(PERDIF_BUILD_CLI "Build the two command-line programs" ON)
 option(PERDIF_BUILD_EXAMPLES "Build the in-memory C example" ON)
-option(PERDIF_BUILD_BENCHMARKS "Build the synthetic benchmark" OFF)
+option(PERDIF_BUILD_BENCHMARKS "Build benchmarks and the CLI comparison tool" OFF)
 
 option(PERDIF_TEST_YAHOO "Run the complete Yahoo regression in CTest" OFF)
 
 include(cmake/PerDifCBLAS.cmake)
-add_library(perdif src/sparse/model.c src/diffusion/walk.c src/optimization/fit.c)
+add_library(perdif src/sparse/model.c src/diffusion/walk.c src/diffusion/batch.c src/optimization/fit.c)
 add_library(PerDif::perdif ALIAS perdif)
 set_target_properties(perdif PROPERTIES
   VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
@@ -25,7 +25,7 @@ target_link_libraries(perdif PRIVATE PerDif::CBLAS m)
 
 if(PERDIF_BUILD_CLI)
   find_package(Threads REQUIRED)
-  add_library(perdif_cli STATIC cli/args.c cli/input.c cli/output.c cli/run.c)
+  add_library(perdif_cli STATIC cli/args.c cli/cache.c cli/input.c cli/output.c cli/run.c)
   target_compile_definitions(perdif_cli PRIVATE _POSIX_C_SOURCE=200809L
     $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
   target_compile_features(perdif_cli PUBLIC c_std_11)
@@ -55,6 +55,13 @@ if(PERDIF_BUILD_BENCHMARKS)
   target_compile_features(perdif_benchmark PRIVATE c_std_11)
   target_compile_definitions(perdif_benchmark PRIVATE _POSIX_C_SOURCE=200809L)
   target_link_libraries(perdif_benchmark PRIVATE PerDif::perdif m)
+  if(PERDIF_BUILD_CLI)
+    add_executable(perdif_compare benchmark/compare.c)
+    target_include_directories(perdif_compare PRIVATE cli)
+    target_compile_definitions(perdif_compare PRIVATE _POSIX_C_SOURCE=200809L
+      $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
+    target_link_libraries(perdif_compare PRIVATE perdif_cli m)
+  endif()
 endif()
 
 if(BUILD_TESTING)
@@ -74,9 +81,19 @@ if(BUILD_TESTING)
   endif()
   if(PERDIF_BUILD_CLI)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-    set(integration_tests cli)
+    set(integration_tests cli cache)
     if(PERDIF_TEST_YAHOO)
       list(APPEND integration_tests yahoo)
+      if(TARGET perdif_compare)
+        foreach(strategy IN ITEMS free dictionary)
+          add_test(NAME compare_${strategy} COMMAND perdif_compare learn
+            -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=${strategy} -max_walk=3)
+        endforeach()
+        add_test(NAME compare_validation COMMAND perdif_compare mselect
+          -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -max_walk=10)
+        set_tests_properties(compare_free compare_dictionary compare_validation PROPERTIES
+          ENVIRONMENT "OPENBLAS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
+      endif()
     endif()
     foreach(suite IN LISTS integration_tests)
       add_test(NAME ${suite} COMMAND ${CMAKE_COMMAND} -E env

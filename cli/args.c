@@ -25,6 +25,8 @@ static void usage(bool selection) {
            "  -dataset=NAME     Use data/in/NAME and data/out/NAME (default yahoo)\n"
            "  -input_dir=PATH   Read dataset files directly from PATH\n"
            "  -output_dir=PATH  Write this run's results under PATH\n"
+           "  -cache_dir=PATH   Reuse validated binary candidate lists under PATH\n"
+           "  -reference        Use the scalar reference implementation\n"
            "  -max_walk=K       Maximum number of steps (default 5)\n"
            "  -usr_threads=N    Number of workers across users (default CPU count)\n"
            "  -num_threads=N    Divide N workers across models and users instead\n"
@@ -66,6 +68,8 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"dataset", required_argument, NULL, 'd'},
                                             {"input_dir", required_argument, NULL, 'I'},
                                             {"output_dir", required_argument, NULL, 'O'},
+                                            {"cache_dir", required_argument, NULL, 'C'},
+                                            {"reference", no_argument, NULL, 'r'},
                                             {"strategy", required_argument, NULL, 's'},
                                             {"bpr_fit", no_argument, NULL, 'b'},
                                             {"save_vals", no_argument, NULL, 'v'},
@@ -123,6 +127,14 @@ options_t parse_options(int argc, char **argv, bool selection) {
             break;
         case 'O':
             output = optarg;
+            break;
+        case 'C':
+            if (!*optarg)
+                fail("Expected a nonempty cache directory path");
+            args.cache_dir = optarg;
+            break;
+        case 'r':
+            args.reference = true;
             break;
         case 't':
         case 'i':

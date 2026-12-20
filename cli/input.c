@@ -19,7 +19,7 @@ typedef struct {
     const char *path;
     FILE *file;
     char *line, *next;
-    size_t capacity, row;
+    size_t capacity, row, length;
 } reader_t;
 
 typedef struct {
@@ -43,13 +43,15 @@ static reader_t reader(const char *path) {
 }
 
 static bool read_row(reader_t *r) {
-    if (getline(&r->line, &r->capacity, r->file) < 0) {
+    ssize_t length = getline(&r->line, &r->capacity, r->file);
+    if (length < 0) {
         if (!feof(r->file) || fclose(r->file))
             fail("%s: %s", r->path, strerror(errno));
         free(r->line);
         return false;
     }
     ++r->row;
+    r->length = (size_t)length;
     r->next = r->line;
     return true;
 }
@@ -167,11 +169,14 @@ static void load_models(dataset_t *data, const char *directory) {
 
 // Transpose from file order to contiguous, per-user candidate lists. Each
 // list starts with the target. Repeated sampled negatives retain their order.
-static void load_candidates(split_t *split, const char *path, size_t users, size_t items) {
+static void load_candidates(split_t *split, const char *path, size_t users, size_t items,
+                            uint64_t *source_hash) {
     reader_t r = reader(path);
     split->candidates = allocate(users, sizeof(*split->candidates));
     size_t capacity = 0;
     while (read_row(&r)) {
+        if (source_hash)
+            *source_hash = candidate_hash(*source_hash, r.line, r.length);
         if (r.row > capacity) {
             capacity = capacity ? product(capacity, 2) : 8;
             for (size_t u = 0; u < users; ++u)
@@ -194,13 +199,19 @@ static void load_candidates(split_t *split, const char *path, size_t users, size
     split->count = r.row;
 }
 
-static split_t load_split(dataset_t *data, const char *ratings, const char *candidates) {
+static split_t load_split(dataset_t *data, const char *ratings, const char *candidates,
+                          const char *cache_dir) {
     matrix_t history = read_matrix(ratings, false);
     if (data->n_users && history.rows != data->n_users)
         fail("%s: user count differs from the training matrix", ratings);
     data->n_users = history.rows;
     split_t split = {.offsets = history.offsets, .items = history.columns};
-    load_candidates(&split, candidates, data->n_users, data->n_items);
+    const char *name = strrchr(candidates, '/');
+    char *cache = cache_dir ? join_path(cache_dir, name ? name + 1 : candidates, ".pdc") : NULL;
+    bool hit = cache && read_candidate_cache(cache, candidates, &split, data->n_users, data->n_items);
+    uint64_t source_hash = CANDIDATE_HASH_INIT;
+    if (!hit)
+        load_candidates(&split, candidates, data->n_users, data->n_items, cache ? &source_hash : NULL);
 
     // Fail before starting any workers if labels leaked into a user history.
     size_t *seen = allocate(data->n_items, sizeof(*seen));
@@ -221,6 +232,12 @@ static split_t load_split(dataset_t *data, const char *ratings, const char *cand
         }
     }
     free(seen);
+    if (cache) {
+        if (!hit)
+            write_candidate_cache(cache, source_hash, &split, data->n_users, data->n_items);
+        fprintf(stderr, "Candidate cache %s: %s\n", hit ? "hit" : "wrote", candidates);
+        free(cache);
+    }
     return split;
 }
 
@@ -234,7 +251,9 @@ dataset_t load_dataset(const options_t *options) {
 
     char *ratings = join_path(dir, "R.csr", "");
     char *cv = join_path(dir, "CV.csr", "");
-    data.train = load_split(&data, ratings, cv);
+    if (options->cache_dir)
+        ensure_directory(options->cache_dir);
+    data.train = load_split(&data, ratings, cv, options->cache_dir);
     free(ratings);
     free(cv);
     if (!options->selection) {
@@ -249,7 +268,7 @@ dataset_t load_dataset(const options_t *options) {
             if (!data.test_path)
                 fail("Cannot allocate test path");
         }
-        data.test = load_split(&data, full, data.test_path);
+        data.test = load_split(&data, full, data.test_path, options->cache_dir);
         free(full);
     }
     printf("Loaded %zu users, %zu items, %zu model(s) from %s\n", data.n_users, data.n_items,

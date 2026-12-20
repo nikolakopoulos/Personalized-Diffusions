@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "optimization/fit.h"
 
@@ -87,6 +88,51 @@ static void check_dictionaries(void) {
     }
 }
 
+// Compare the prepared path with the explicit candidate-by-profile design,
+// reusing one workspace for different users, including failed and zero fits.
+static void check_workspace(size_t rows, size_t steps) {
+    enum { max_rows = 37, max_steps = 32 };
+    assert(rows <= max_rows && steps <= max_steps);
+    double walks[max_rows * max_steps] = {0}, actual[max_steps], reference[max_steps];
+    const perdif_strategy strategies[] = {
+        PERDIF_SINGLE_BEST, PERDIF_FREE, PERDIF_PPR, PERDIF_HK, PERDIF_DICTIONARY
+    };
+    const perdif_loss losses[] = {PERDIF_RMSE, PERDIF_PAIRWISE};
+    for (size_t s = 0; s < sizeof(strategies) / sizeof(*strategies); ++s) {
+        for (size_t l = 0; l < sizeof(losses) / sizeof(*losses); ++l) {
+            pd_fit_workspace *w;
+            assert(pd_fit_create(&w, rows, steps, strategies[s], losses[l]) == PERDIF_OK);
+            assert(pd_fit_run(w, NULL, actual) == PERDIF_INVALID_ARGUMENT);
+            assert(pd_fit_run(w, walks, NULL) == PERDIF_INVALID_ARGUMENT);
+            // Include tiny probabilities where the squared Gram norm underflows,
+            // zero curvature, and the initial data again after each edge case.
+            for (int trial = 0; trial < 5; ++trial) {
+                memset(walks, 0, rows * steps * sizeof(*walks));
+                for (size_t k = 1; k < steps; ++k) {
+                    double *p = walks + k * rows;
+                    for (size_t i = 0; i < rows; ++i) {
+                        if (trial == 0 || trial == 4)
+                            p[i] = ((7 * k + 13 * i) % 17) / (17.0 * rows);
+                        else if (trial == 1) // nearly cancelling pairwise differences
+                            p[i] = (0.5 + (i % 2) * 1e-14) / rows;
+                        else if (trial == 2)
+                            p[i] = 1e-100 / (k + i);
+                    }
+                }
+                assert(pd_optimize(rows, steps, walks, strategies[s], losses[l], reference) ==
+                       PERDIF_OK);
+                assert(pd_fit_run(w, walks, actual) == PERDIF_OK);
+                check_distribution(actual, steps);
+                for (size_t k = 0; k < steps; ++k)
+                    assert(fabs(actual[k] - reference[k]) < 1e-10);
+                walks[rows * steps - 1] = NAN;
+                assert(pd_fit_run(w, walks, actual) == PERDIF_NUMERICAL_ERROR);
+            }
+            pd_fit_free(w);
+        }
+    }
+}
+
 static void check_errors(void) {
     double walks[] = {0.1, 0.2, 0.3, 0.4};
     double theta[2];
@@ -105,12 +151,23 @@ static void check_errors(void) {
     walks[3] = NAN;
     assert(pd_optimize(2, 2, walks, PERDIF_SINGLE_BEST, PERDIF_RMSE, theta) ==
            PERDIF_NUMERICAL_ERROR);
+
+    pd_fit_workspace *w;
+    assert(pd_fit_create(NULL, 2, 2, PERDIF_FREE, PERDIF_RMSE) == PERDIF_INVALID_ARGUMENT);
+    assert(pd_fit_create(&w, 2, INT_MAX, PERDIF_FREE, PERDIF_RMSE) == PERDIF_INVALID_ARGUMENT);
+    assert(w == NULL);
+    assert(pd_fit_run(NULL, walks, theta) == PERDIF_INVALID_ARGUMENT);
+    pd_fit_free(NULL);
 }
 
 int main(void) {
     check_losses();
     check_unreachable();
     check_dictionaries();
+    check_workspace(37, 4);  // reduced for all three dictionaries
+    check_workspace(37, 16); // reduced only for the combined dictionary
+    check_workspace(37, 32); // many walk lengths
+    check_workspace(2, 4);   // few candidates
     check_errors();
     puts("PerDif fitting tests passed.");
     return 0;

@@ -119,6 +119,133 @@ static void test_fit(void) {
     perdif_model_free(m);
 }
 
+static void test_batch_scoring(size_t k) {
+    // Two full eight-request blocks and a single-request tail. The first
+    // query omits node 1, but paths through it still contribute to node 0.
+    enum { users = 17, width = 4, max_k = 31 };
+    const perdif_query cases[] = {
+        {ITEMS(2, 0), ITEMS(0, 2, 2, 0)},
+        {ITEMS(1), ITEMS(1, 0, 2, 0)},
+        {ITEMS(0), ITEMS(2, 1, 0, 1)},
+    };
+    const size_t lengths[] = {k, 0, k / 2};
+    perdif_query q[users], all[users];
+    double theta[users * (max_k + 1)] = {0}, walks[users * (max_k + 1) * width];
+    double scores[users * width], catalog[users * 3];
+    perdif_model *m = example_model();
+    perdif_workspace *w;
+    OK(perdif_workspace_create(&w, 3, k));
+    for (size_t u = 0; u < users; ++u) {
+        q[u] = cases[u % 3];
+        all[u] = (perdif_query){q[u].history, {NULL, 0}};
+        double *row = theta + u * (k + 1);
+        row[0] = 0.25;
+        row[lengths[u % 3]] += 0.75;
+    }
+    OK(perdif_walks_batch(m, w, q, users, walks));
+    OK(perdif_score_batch(m, w, q, users, theta, scores));
+    OK(perdif_score_batch(m, w, all, users, theta, catalog));
+    for (size_t u = 0; u < users; ++u) {
+        double expected[(max_k + 1) * width], full[3];
+        OK(perdif_walks(m, q[u].history, q[u].candidates, k, expected));
+        OK(perdif_score(m, q[u].history, k, theta + u * (k + 1), full));
+        for (size_t j = 0; j < (k + 1) * width; ++j)
+            near(walks[u * (k + 1) * width + j], expected[j]);
+        for (size_t j = 0; j < width; ++j)
+            near(scores[u * width + j], full[q[u].candidates.ids[j]]);
+        for (size_t j = 0; j < 3; ++j)
+            near(catalog[u * 3 + j], full[j]);
+    }
+    if (!k)
+        INVALID(perdif_fit_batch(m, w, q, users, PERDIF_FREE, PERDIF_RMSE, scores, NULL));
+    perdif_workspace_free(w);
+    perdif_model_free(m);
+}
+
+static void test_batch_fit(void) {
+    // Reuse a workspace across both dictionary paths and both losses.
+    // Repeated negatives count independently. Item 2 is an isolated seed.
+    enum { users = 11, k = 3 };
+    const perdif_query cases[] = {
+        {ITEMS(0), ITEMS(1, 2, 2, 2, 2)},
+        {ITEMS(1), ITEMS(0, 2, 2, 2, 2)},
+        {ITEMS(2), ITEMS(0, 1, 1, 1, 1)},
+        {ITEMS(0), ITEMS(2, 1, 1, 1, 1)},
+    };
+    perdif_query q[users];
+    double theta[users * (k + 1)], mu[users * k];
+    perdif_model *m = example_model();
+    perdif_workspace *w;
+    OK(perdif_workspace_create(&w, 3, k));
+    for (int strategy = PERDIF_FREE; strategy <= PERDIF_DICTIONARY; ++strategy) {
+        for (int loss = PERDIF_RMSE; loss <= PERDIF_PAIRWISE; ++loss) {
+            for (size_t width = 2; width <= 5; width += 3) {
+                for (size_t u = 0; u < users; ++u) {
+                    q[u] = cases[u % 4];
+                    q[u].candidates.count = width;
+                }
+                OK(perdif_fit_batch(m, w, q, users, strategy, loss, theta, mu));
+                for (size_t u = 0; u < users; ++u) {
+                    double t[k + 1], c[k];
+                    OK(perdif_fit(m, q[u].history, q[u].candidates, k, strategy, loss, t, c));
+                    for (size_t j = 0; j <= k; ++j)
+                        assert(fabs(theta[u * (k + 1) + j] - t[j]) < 1e-8);
+                    for (size_t j = 0; j < k; ++j)
+                        assert(fabs(mu[u * k + j] - c[j]) < 1e-8);
+                }
+            }
+        }
+    }
+    perdif_workspace_free(w);
+    perdif_model_free(m);
+}
+
+static void test_batch_errors(void) {
+    perdif_workspace *w;
+    INVALID(perdif_workspace_create(NULL, 3, 1));
+    INVALID(perdif_workspace_create(&w, 0, 1));
+    INVALID(perdif_workspace_create(&w, SIZE_MAX, 1));
+    INVALID(perdif_workspace_create(&w, 3, SIZE_MAX));
+    assert(!w);
+    perdif_workspace_free(NULL);
+    perdif_model *m = example_model();
+    perdif_query q[9] = {{ITEMS(0), ITEMS(1, 2)}};
+    double out[9 * 2 * 2], theta[9 * 2] = {0};
+    for (size_t u = 0; u < 9; ++u) {
+        q[u] = q[0];
+        theta[u * 2 + 1] = 1;
+    }
+    OK(perdif_workspace_create(&w, 2, 1));
+    INVALID(perdif_walks_batch(m, w, q, 1, out));
+    perdif_workspace_free(w);
+    OK(perdif_workspace_create(&w, 3, 1));
+    INVALID(perdif_walks_batch(m, w, q, 0, out));
+    INVALID(perdif_walks_batch(m, w, q, SIZE_MAX, out));
+    INVALID(perdif_walks_batch(m, w, NULL, 1, out));
+    INVALID(perdif_score_batch(m, w, q, 1, NULL, out));
+    // Reject inconsistent widths even at the start of a new block.
+    q[8].candidates = ITEMS(1, 2, 2);
+    INVALID(perdif_walks_batch(m, w, q, 9, out));
+    INVALID(perdif_score_batch(m, w, q, 9, theta, out));
+    INVALID(perdif_fit_batch(m, w, q, 9, PERDIF_FREE, PERDIF_RMSE, out, NULL));
+    q[8].candidates = ITEMS(1, 1);
+    INVALID(perdif_fit_batch(m, w, q, 9, PERDIF_FREE, PERDIF_RMSE, out, NULL));
+    q[8].candidates = ITEMS(1, 0);
+    INVALID(perdif_fit_batch(m, w, q, 9, PERDIF_FREE, PERDIF_RMSE, out, NULL));
+    q[8].candidates = ITEMS(1, 3);
+    INVALID(perdif_score_batch(m, w, q, 9, theta, out));
+    q[8] = q[0];
+    q[8].history = ITEMS(0, 0);
+    INVALID(perdif_walks_batch(m, w, q, 9, out));
+    theta[1] = NAN;
+    INVALID(perdif_score_batch(m, w, q, 1, theta, out));
+    OK(perdif_fit_batch(m, w, q, 1, PERDIF_FREE, PERDIF_RMSE, theta, NULL));
+    OK(perdif_score_batch(m, w, q, 1, theta, out));
+    near(out[0], theta[1]);
+    perdif_workspace_free(w);
+    perdif_model_free(m);
+}
+
 static void test_recoverable_errors(void) {
     perdif_model *m = NULL;
     const uint64_t offsets[] = {0, 1, 1};
@@ -153,6 +280,11 @@ int main(void) {
     test_graph();
     test_joint_walk();
     test_fit();
+    test_batch_scoring(0);
+    test_batch_scoring(1);
+    test_batch_scoring(31);
+    test_batch_fit();
+    test_batch_errors();
     test_recoverable_errors();
     puts("PerDif public API tests passed.");
     return 0;

@@ -56,11 +56,38 @@ Use `#include <perdif/perdif.h>`. All C indices are **zero-based**. The [command
 | `perdif_evaluate` | Candidate scores with the target first, cutoff | One `perdif_metrics` with the contributions for this user |
 | `perdif_model_free` | A model or `NULL` | Releases all storage owned by the model |
 
-Keep a model alive until every call using it has returned. The library holds no references to the input arrays after construction. Parallel callers may use the same model with their own output buffers. Each call allocates its own scratch space. Check returned status values before using outputs. `perdif_strerror` returns a static diagnostic string. Error paths return control to the caller without writing files or terminating the host process.
+Keep a model alive until every call using it has returned. The library holds no references to the input arrays after construction. Parallel callers may use the same model with their own output buffers. Each scalar call allocates its own scratch space. Check returned status values before using outputs. `perdif_strerror` returns a static diagnostic string. Error paths return control to the caller without writing files or terminating the host process.
 
 Use distinct item IDs for a nonempty history. For fitting, none of the candidates can have appeared in that history. For scoring, theta must contain finite nonnegative entries with a sum within `1e-8` of one. Filter seen IDs before sorting the unseen scores. To compute a held-out metric, gather scores in candidate order before calling `perdif_evaluate`.
 
-### Optional joint user–item walk
+## Batch queries
+
+The batch API is available from version 1.1. Create one `perdif_workspace` per concurrent caller. It works with any model of the configured node count and any positive number of requests. The maximum length *K* is fixed for its lifetime. Each `perdif_query` borrows a history and an ordered candidate list until the call returns. History lengths may differ. Candidate counts must agree within a call, and can change between calls.
+
+For *n* queries with *r* candidates, allocate contiguous arrays of doubles. Query *j* starts at *j* times the indicated row size.
+
+| Call | Row size | Within one query |
+| --- | ---: | --- |
+| `perdif_walks_batch` | *(K + 1) × r* | Step first, then candidate. Require *r* ≥ 1. |
+| `perdif_fit_batch` | *K + 1* for theta and *K* for optional mu | Target first, at least one negative, *K* ≥ 1. Repeated negatives retain their multiplicity. |
+| `perdif_score_batch` | *r* or *m* | Scores in candidate order. Use `{NULL, 0}` for every candidate list to score all *m* nodes in node order. |
+
+For example, given `model`, `k`, `n`, two arrays of queries and the output buffers, a caller can fit on the original histories and then score on histories that include the validation interaction.
+
+```c
+perdif_workspace *work = NULL;
+perdif_status status = perdif_workspace_create(&work, perdif_model_size(model), k);
+if (status == PERDIF_OK)
+    status = perdif_fit_batch(model, work, train, n, PERDIF_DICTIONARY,
+                              PERDIF_RMSE, theta, NULL);
+if (status == PERDIF_OK)
+    status = perdif_score_batch(model, work, test, n, theta, scores);
+perdif_workspace_free(work);
+```
+
+Keep the same user order in `train` and `test`. Reuse the workspace for further calls before freeing it. Internally the library processes up to eight queries at a time. Training storage is created on demand and reused while the candidate count, strategy and loss stay the same. Share model data freely. Keep workspaces and outputs private to each caller. On any error discard the outputs of that call. The workspace remains reusable.
+
+## Optional joint user–item walk
 
 `perdif_model_bipartite` builds a separate graph from an existing item model, one history per user and a crossing probability. It places the *n* users before the *m* items. Start a walk from the singleton user ID and add *n* to each item ID when gathering candidates. The item scores occupy indices *n* through *n + m − 1*. Isolated nodes keep the mass that would have crossed. Free both models independently.
 

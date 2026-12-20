@@ -13,11 +13,12 @@ typedef struct {
     char *input_dir;
     char *output_dir;
     char *legacy_test;
+    const char *cache_dir; // Optional, borrowed from argv.
     const char *strategy_name;
     perdif_strategy strategy;
     perdif_loss loss;
     size_t k, user_threads, total_threads;
-    bool selection, save_scores;
+    bool selection, save_scores, reference;
 } options_t;
 
 typedef struct {
@@ -49,6 +50,15 @@ dataset_t load_dataset(const options_t *options);
 void free_dataset(dataset_t *data);
 void write_results(const options_t *options, const dataset_t *data, const result_t *results,
                    size_t workers);
+void ensure_directory(const char *path);
+
+// Candidate checksums cover the source bytes, including separators and line endings.
+#define CANDIDATE_HASH_INIT UINT64_C(0)
+uint64_t candidate_hash(uint64_t hash, const void *bytes, size_t length);
+bool read_candidate_cache(const char *path, const char *source, split_t *split, size_t users,
+                          size_t items);
+void write_candidate_cache(const char *path, uint64_t source_hash, const split_t *split,
+                           size_t users, size_t items);
 
 _Noreturn void fail(const char *format, ...);
 void *allocate(size_t count, size_t size);

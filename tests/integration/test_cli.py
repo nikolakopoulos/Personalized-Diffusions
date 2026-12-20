@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -64,7 +65,7 @@ class PerDif(unittest.TestCase):
         self.assertIn("HR=1.0000  ARHR=1.0000  NDCG=1.0000", text)
 
         run = self.metadata(self.out / "learn.tsv")
-        self.assertEqual(run["workers"], "3")
+        self.assertEqual(run["workers"], "1")
         self.assertEqual(run["strategy"], "single-best")
         self.assertEqual(run["model_0"], "cycle.model")
         self.assertEqual(run["save_vals"], "1")
@@ -121,6 +122,44 @@ class PerDif(unittest.TestCase):
                         self.assertTrue(all(0 <= x <= 1 for x in row))
                     self.command("learn", *args, "-usr_threads=1")
                     self.assertEqual(theta, matrix(self.params / "cycle.model.theta"))
+
+    def test_batch_and_partial_tail_match_reference(self):
+        # Repeat the three fixture users across one full batch and a tail.
+        n = 11
+        for name in ("R.csr", "R_full.csr"):
+            path = self.data / name
+            rows = path.read_text().splitlines()
+            path.write_text("".join(rows[u % 3] + "\n" for u in range(n)))
+        for name in ("CV.csr", "TestSet.csr"):
+            path = self.data / name
+            rows = [line.split()[1::2] for line in path.read_text().splitlines()]
+            if name == "TestSet.csr":
+                rows.append(rows[1])  # Four test candidates, three for fitting.
+            path.write_text("".join(
+                " ".join(f"{u + 1} {row[u % 3]}" for u in range(n)) + "\n" for row in rows))
+
+        for loss, flags in (("rmse", []), ("pairwise", ["-bpr_fit"])):
+            with self.subTest(loss=loss):
+                args = ["-usr_threads=1", "-strategy=free", "-max_walk=3", "-save_vals", *flags]
+                reference, batch = self.root / loss / "reference", self.root / loss / "batch"
+                self.command("learn", *args, "-reference", f"-output_dir={reference}")
+                self.command("learn", *args, f"-output_dir={batch}")
+                self.assertEqual(self.metadata(reference / "learn.tsv")["kernels"], "reference")
+                meta = self.metadata(batch / "learn.tsv")
+                self.assertEqual((meta["kernels"], meta["workers"], meta["loss"]), ("batch", "1", loss))
+                self.assertEqual([len(row) for row in matrix(batch / "predictions/w0.pred")], [4] * n)
+                for name in ("model_parameters/cycle.model.theta", "model_parameters/cycle.model.mu",
+                             "predictions/w0.pred", "predictions/cycle.model.results"):
+                    self.assertEqual((reference / name).read_bytes(), (batch / name).read_bytes(),
+                                     name)
+
+    def test_benchmark_correctness_checks(self):
+        run = subprocess.run(
+            [sys.executable, ROOT / "benchmark/yahoo.py", "--bin-dir", BIN,
+             "--input-dir", self.data, "--reps", "0", "--check-scores"],
+            cwd=self.root, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_selection_needs_no_test_data(self):
         (self.data / "TestSet.csr").unlink()
