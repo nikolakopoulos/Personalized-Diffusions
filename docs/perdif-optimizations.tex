@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, verified simplex projection and convergence diagnostics},
+ pdfsubject={Batched walks, verified projections and experimental solvers},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -61,20 +61,20 @@
 \color{Ink}
 \pdfbookmark[1]{Overview}{overview}
 {\sffamily\bfseries\fontsize{26}{31}\selectfont Efficient fitting and scoring in PerDif\par}
-{\sffamily\large\color{Teal}Batched graph walks, simplex projection and convergence diagnostics\par}
+{\sffamily\large\color{Teal}Batched graph walks, simplex projection and solver experiments\par}
 \medskip
 \lbl{Abstract.}
-PerDif learns a distribution over walk lengths for each user. Many users share
-the same graph and diffusion profiles, yet their histories, targets and fitted
-weights differ. We describe how the C implementation shares a sparse traversal,
-reuses fitting storage and evaluates the dictionary objective through a small
-matrix of walk inner products. In Phases I and II, median Yahoo run time
+PerDif learns a distribution over walk lengths for each user. The C implementation
+shares graph traversals, reuses fitting storage and evaluates the dictionary
+objective through a small matrix of walk inner products. In Phases I and II, median Yahoo run time
 with a warm candidate cache improved by \textbf{2.80$\times$ for Free},
 \textbf{1.80$\times$ for Dictionary} and \textbf{2.51$\times$ for validation}
 relative to the scalar path with text input. All 87,684 target ranks agreed
 with the scalar implementation. Phase III reuses verified active sets and reports
 a bound on further loss reduction. With one worker, Dictionary
 compute time fell from 6.46 to 4.05 seconds relative to the batched baseline.
+In Phase IV, a convex-hull solver sped up walks, fitting and scoring combined by
+$2.82\times$ on the three-step one-hot task. It changed 15 of 7,307 target ranks.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -101,18 +101,18 @@ compute time fell from 6.46 to 4.05 seconds relative to the batched baseline.
 of five launches on an Apple M4 with ten workers. Shorter is faster. The warm-cache
 measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 
-\subsection{Three phases of implementation work}
-\textbf{I. Reuse invariant data.} Store parsed candidate lists between experiments.
-Within a run, give each worker reusable buffers and a dictionary of normalized
-profiles. These changes reduce repeated parsing, allocation and setup.
+\subsection{Implementation and solver experiments}
+\textbf{I. Reuse invariant data.} Cache candidate lists between runs and prepare
+buffers and normalized diffusion profiles once per worker.
 
-\textbf{II. Share arithmetic and memory traffic.} Traverse an edge for several users at
-once. Accumulate only requested test scores. Form a dictionary quadratic from
-walk inner products while keeping the original constrained optimization problem.
+\textbf{II. Share computation.} Traverse edges in batches, score only requested
+candidates and form the dictionary quadratic from walk inner products.
 
 \textbf{III. Reuse active profiles.} Verify the previous support before searching
-again, vectorize independent operations and measure optimality at the final
-iterate. Pages 7--9 isolate these changes from the earlier speedups.
+again, vectorize independent operations and measure the final optimality gap.
+
+\textbf{IV. Compare solvers.} Pages 10--12 examine early stopping and two methods
+that start at the best individual profile. The library retains projected gradient.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -294,7 +294,7 @@ Consequently, a large reduction in the product count for setup can yield a
 modest reduction in total fitting time. Regrouping products can also alter the
 last few bits, which motivates the score and rank comparisons on page~6.
 
-\where{\code{src/optimization/fit.c}, \code{tests/unit/fit.c} and \code{docs/method.md}.}
+\where{\code{src/optimization/quadratic.h}, \code{tests/unit/fit.c} and \code{docs/method.md}.}
 \newpage
 \section{Yahoo results for Phases I and II}
 The bundled data contain 7,307 users and 3,312 items. Each user has a target
@@ -532,7 +532,7 @@ point. The diagnostic record marks zero iterations. Single-best exhaustively
 checks the individual lengths. Its zero gap refers only to that finite choice,
 with no claim about the best mixture.
 
-\where{\code{src/optimization/fit.c}, \code{include/perdif/perdif.h} and the diagnostic columns in \code{DATA.md}.}
+\where{\code{src/optimization/quadratic.h}, \code{src/optimization/fit.c} and the columns in \code{DATA.md}.}
 \newpage
 \section{Comparing projection policies}
 We held the batched Yahoo Dictionary workload fixed at $K=3$ with squared
@@ -594,4 +594,199 @@ export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 Use the Python trials for timings. The C comparisons include diagnostics.
 
 \where[Data]{Individual trials in \code{benchmark/results/}. Protocol in \code{benchmark/README.md}.}
+\newpage
+\section{Can we avoid most projections?}
+Phase III makes a projected step cheaper. Phase IV asks how many steps we
+can avoid, and what changes when we do. These experiments use a separate
+program. The library keeps its original solver and stopping rules.
+
+\subsection{IV-A  /  Stop early when the gap is small}
+After every 16 completed projections, the next gradient product is already
+available. If $\sum_j x_j(g_j-\min_i g_i)\le\varepsilon$, return the current
+iterate before projecting again. Each check costs $O(d)$ for $d$ profiles.
+The coordinate tolerance and iteration limit on page~4 still apply, so
+$\varepsilon$ bounds only the fits that actually stop on this test.
+
+\subsection{IV-B  /  Solve on a face of the simplex}
+Start at the vertex minimizing $Q_{jj}+c_j$. If the gap is too large, add
+the profile with smallest gradient to the working set $A$. Choose an anchor
+$a\in A$ and write $x=e_a+Dz$, with columns $e_j-e_a$ for
+$j\in A\setminus\{a\}$. This enforces $\one^\top x=1$. Setting the gradient in
+$z$ to zero gives a small linear system,
+\[
+ (D^\top Q D)z=-D^\top(Qe_a+c/2).
+\]
+If the solution has negative entries in $x$, move toward it only as far as
+the first boundary, drop the blocking coordinates and solve again. A face
+solve costs $O(|A|^3)$. The full matrix $Q$ can be singular because its rank
+is at most $s=K+1$. A small face can still have positive curvature. We reject
+unresolved Cholesky pivots and cap the number of face solves at $4d$.
+
+\subsection{IV-C  /  Transfer mass between profiles in walk space}
+The feasible walk weights form the convex hull of the columns $B_j$. Instead
+of building $Q$, use $G=X^\top X$ and $b=-2X^\top y$ from page~4. Starting
+at the best vertex, reconstruct $\theta=Bx$ and compute
+$g=B^\top(2G\theta+b)$. Transfer mass from the largest-gradient occupied
+profile $i$ to the smallest-gradient profile $j$. With $v=B_j-B_i$,
+\[
+ f(\theta+\alpha v)-f(\theta)
+    =-\alpha(g_i-g_j)+\alpha^2 v^\top Gv,\qquad 0\le\alpha\le x_i .
+\]
+Here $f$ denotes the loss in walk coordinates. For positive curvature take
+$\alpha=\min\{x_i,(g_i-g_j)/(2v^\top Gv)\}$. For zero curvature and descent,
+transfer all of $x_i$. This pairwise Frank--Wolfe step costs $O(s^2+sd)$.
+It can make very slow progress on nearly flat problems. We cap it at
+4,096 transfers.
+
+\blockstart
+\begin{tikzpicture}[x=1.68cm,y=1.18cm,font=\small\sffamily,>=Stealth]
+\foreach \off/\title in {0/{Active face},4.3/{Pairwise transfer}}{
+  \begin{scope}[shift={(\off,0)}]
+    \coordinate (a) at (0,0);
+    \coordinate (b) at (3,0);
+    \coordinate (c) at (1.8,2);
+    \coordinate (p) at (1.15,0);
+    \coordinate (z) at (1.15,.55);
+    \filldraw[fill=Pale,draw=Slate,thin] (a)--(b)--(c)--cycle;
+    \node[above right,text=Ink,font=\small\sffamily\bfseries] at (-.12,1.72) {\title};
+    \foreach \pt/\pos/\lab in {a/below/1,b/below/2,c/above/3}{
+      \fill[Ink] (\pt) circle (1.55pt) node[\pos] {$B_{\lab}$};
+    }
+    \draw[->,Slate,line width=1pt] (a)--(p);
+    \fill[Ink] (p) circle (1.45pt) node[below] {$P$};
+    \fill[Teal] (z) circle (1.8pt) node[above left,inner sep=1pt] {$\theta^\star$};
+    \ifdim \off pt=0pt
+      \draw[->,Teal,line width=1pt] (p)--(z);
+    \else
+      \draw[->,Rust,line width=1pt] (p)--(1.4235,.3039)
+        node[right,inner sep=2pt] {$T$};
+    \fi
+  \end{scope}
+}
+\end{tikzpicture}
+\blockend
+\note{Figure 5.}{Schematic with three profiles. Both methods reach $P$ on an edge.
+Adding $B_3$ lets the face solve reach the interior minimum. Moving mass from
+$B_1$ to $B_3$ restricts the next step to a parallel segment ending at $T$.}
+
+\where[Code]{\code{benchmark/solvers/} and the optional gap test in \code{src/optimization/quadratic.h}.}
+\newpage
+\section{What determines the speedup?}
+On the three-step Yahoo Dictionary problem, the best individual profile
+often already satisfies the optimality test. In those cases a single scan
+and a certificate replace the projected-gradient loop. For one-hot loss,
+\textbf{6,743} of 7,307 users finished at the initial vertex in both new
+solvers. With pairwise loss the count was \textbf{7,306}.
+
+\subsection{One worker, two loss functions}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrr@{}}
+\toprule
+\textbf{Loss} & \textbf{Method} & \textbf{Fit (s)} & \textbf{Fit gain} &
+\textbf{Compute (s)} & \textbf{Compute gain} & \textbf{Steps}\\
+\midrule
+One-hot & Baseline & 2.683 & $1.00\times$ & 4.060 & $1.00\times$ & 10,556,709\\
+ & Gap & 2.660 & $1.01\times$ & 4.038 & $1.01\times$ & 10,420,703\\
+ & Active & 0.109 & $24.53\times$ & 1.470 & $2.76\times$ & 977\\
+ & Hull & \textbf{0.087} & $30.78\times$ & \textbf{1.442} & $2.82\times$ & 4,644\\
+\addlinespace[4pt]
+Pairwise & Baseline & 0.428 & $1.00\times$ & 1.774 & $1.00\times$ & 1,046,450\\
+ & Gap & 0.428 & $1.00\times$ & 1.772 & $1.00\times$ & 1,046,305\\
+ & Active & 0.163 & $2.62\times$ & 1.501 & $1.18\times$ & 1\\
+ & Hull & \textbf{0.130} & $3.29\times$ & \textbf{1.469} & $1.21\times$ & 1\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 7.}{Medians of four trials. Each gain divides the unrounded baseline
+median by the corresponding method median for the same loss. Steps count
+projections, attempted face solves or transfers. Their costs differ.}
+
+\subsection{What the timers include}
+One process runs all four methods on identical blocks of up to eight users.
+Each block shares one training walk and any pairwise row transformation.
+Fit time includes the walk Gram, the profile transformation when used, the
+solve, recovery of $\theta$ and the final gap check. Each method then scores
+the test candidates with its own weights. Compute sums walk, fit and score
+times within each trial. Loading, evaluation, comparisons and output are
+outside the timers. Page~9 includes evaluation in its compute measurement.
+
+The hull method saved the most fitting time. On one-hot loss, walks and
+scoring together took about 1.35 seconds, leaving little room for a
+faster fit to improve the total further. Pairwise loss needed far fewer
+baseline projections. Its smaller gain illustrates how strongly this
+comparison depends on the workload.
+
+\subsection{Safeguards}
+Both vertex methods allow zeros and keep the uniform mixture on a zero
+design. They target a gap of $5\times10^{-13}$. We require a finite,
+nonnegative mixture with unit mass to $10^{-12}$ and recompute the gap in
+walk coordinates. A gap above $10^{-12}$, a numerical failure or a work cap
+triggers a fresh baseline fit, charged to the method. No restart occurred
+in Table~7. Unit tests cover singular faces and a problem that reaches the transfer cap.
+
+After timing, we check the loss difference directly on the rows of $X$. If
+$e=X\theta_{\rm base}-y$ is the baseline residual and $h=X(\theta-\theta_{\rm base})$, the
+difference is $h^\top(2e+h)$. It must lie between the negative baseline gap
+and the new gap, up to rounding error. This avoids subtracting two large
+pairwise losses.
+
+\where[Platform]{Apple M4, Accelerate, one BLAS thread, same build settings as page~5. After one untimed pass, four fresh processes rotate the starting method.}
+\newpage
+\section{Do better fits preserve ranks?}
+\textbf{A better training objective does not guarantee better recommendations.}
+Both vertex methods reduced the mean one-hot training loss by
+$2.89\times10^{-9}$ at $K=3$. Neither increased any user's loss in the
+residual comparison. Fifteen targets moved by one place. At $K=10$,
+37 targets moved and NDCG fell slightly. All three workloads below retained
+the same top-ten hit decisions for these two methods.
+
+\subsection{Full-precision comparisons on the held-out split}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+\textbf{Loss, $K$} & \textbf{Method} & \textbf{Max gap} &
+\textbf{Max $|\Delta$score$|$} & \textbf{Ranks moved} & \textbf{NDCG@10}\\
+\midrule
+One-hot, 3 & Baseline & $1.93\times 10^{-7}$ & 0 & 0 & 0.3520937\\
+ & Gap & $1.93\times 10^{-7}$ & $9.04\times 10^{-6}$ & 2 & 0.3520937\\
+ & Active & $9.41\times 10^{-19}$ & $9.34\times 10^{-5}$ & 15 & 0.3520969\\
+ & Hull & $4.74\times 10^{-13}$ & $9.34\times 10^{-5}$ & 15 & 0.3520969\\
+\addlinespace[4pt]
+Pairwise, 3 & Baseline & $5.41\times 10^{-5}$ & 0 & 0 & 0.3513141\\
+ & Active & $1.07\times 10^{-17}$ & $4.88\times 10^{-5}$ & 0 & 0.3513141\\
+ & Hull & $1.07\times 10^{-17}$ & $4.88\times 10^{-5}$ & 0 & 0.3513141\\
+\addlinespace[4pt]
+One-hot, 10 & Baseline & $1.70\times 10^{-7}$ & 0 & 0 & 0.3355365\\
+ & Active & $4.67\times 10^{-18}$ & $1.41\times 10^{-4}$ & 37 & 0.3354780\\
+ & Hull & $3.90\times 10^{-13}$ & $1.41\times 10^{-4}$ & 37 & 0.3354780\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 8.}{Changes are relative to the corresponding projected-gradient
+baseline. Each row covers 7,307 users and 7,307,000 test scores. Tied
+negatives rank ahead of the target. Ranks include misses. The ten-step
+comparison was untimed.}
+
+\subsection{Choosing a gap tolerance}
+With one-hot loss at $K=3$, $\varepsilon=10^{-10}$ stopped 456 fits early
+without changing any rank. At $10^{-8}$, 1,966 fits stopped early, saving
+only 1.29\% of projections. At $10^{-7}$, 3,916 fits stopped early, 51 ranks
+moved and one target crossed the cutoff. The largest shift was 18 places.
+A single absolute tolerance has different implications across loss scales.
+
+\subsection{Reproduce Phase IV}
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+make -j2 perdif_solvers
+solver_study() { python3 benchmark/solvers.py --cache-dir=data/out/study "$@"; }
+solver_study --reps 4 --json onehot.json
+solver_study --reps 4 --pairwise --json pairwise.json
+solver_study --reps 0 --max-walk 10 --json longer.json
+solver_study --reps 0 --gap-tol 1e-10 --json tight.json
+solver_study --reps 0 --gap-tol 1e-7 --json loose.json
+\end{Verbatim}
+Keep projected gradient for reproducing earlier runs. We recommend evaluating the hull method on more graphs and splits before offering it as an option.
+
+\where[Data]{Protocol and individual trials in \code{benchmark/README.md} and \code{benchmark/results/solvers-*.json}.}
 \end{document}

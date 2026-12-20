@@ -12,6 +12,7 @@
 *.pred
 .DS_Store
 /perdif_compare
+/perdif_solvers
 /tmp/pdfs/
 *.pdc
 __pycache__/

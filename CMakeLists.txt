@@ -6,7 +6,7 @@ include(CTest)
 
 option(PERDIF_BUILD_CLI "Build the two command-line programs" ON)
 option(PERDIF_BUILD_EXAMPLES "Build the in-memory C example" ON)
-option(PERDIF_BUILD_BENCHMARKS "Build benchmarks and the CLI comparison tool" OFF)
+option(PERDIF_BUILD_BENCHMARKS "Build benchmarks and the CLI comparison tools" OFF)
 
 option(PERDIF_DISABLE_SIMD "Use portable simplex projection kernels" OFF)
 option(PERDIF_TEST_YAHOO "Run the complete Yahoo regression in CTest" OFF)
@@ -66,7 +66,15 @@ if(PERDIF_BUILD_BENCHMARKS)
     target_include_directories(perdif_compare PRIVATE cli)
     target_compile_definitions(perdif_compare PRIVATE _POSIX_C_SOURCE=200809L
       $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
-    target_link_libraries(perdif_compare PRIVATE perdif_cli m)
+    target_link_libraries(perdif_compare PRIVATE perdif_cli PerDif::perdif m)
+
+    # Use the private optimizer kernels even when the installed library hides them.
+    add_executable(perdif_solvers benchmark/solvers/main.c benchmark/solvers/active.c
+      benchmark/solvers/hull.c src/optimization/projection.c)
+    target_include_directories(perdif_solvers PRIVATE cli src)
+    target_compile_definitions(perdif_solvers PRIVATE _POSIX_C_SOURCE=200809L
+      $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
+    target_link_libraries(perdif_solvers PRIVATE perdif_cli PerDif::perdif PerDif::CBLAS m)
   endif()
 endif()
 
@@ -84,6 +92,14 @@ if(BUILD_TESTING)
   target_link_libraries(test_projection PRIVATE m)
   add_test(NAME projection COMMAND test_projection)
 
+  foreach(method IN ITEMS active hull)
+    add_executable(test_${method} tests/unit/${method}.c benchmark/solvers/${method}.c)
+    target_include_directories(test_${method} PRIVATE benchmark/solvers)
+    target_compile_features(test_${method} PRIVATE c_std_11)
+    target_link_libraries(test_${method} PRIVATE m)
+    add_test(NAME ${method} COMMAND test_${method})
+  endforeach()
+
   add_executable(test_api tests/unit/api.c)
   target_compile_features(test_api PRIVATE c_std_11)
   target_link_libraries(test_api PRIVATE PerDif::perdif m)
@@ -94,6 +110,9 @@ if(BUILD_TESTING)
   if(PERDIF_BUILD_CLI)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     set(integration_tests cli cache)
+    if(TARGET perdif_solvers)
+      list(APPEND integration_tests solvers)
+    endif()
     if(PERDIF_TEST_YAHOO)
       list(APPEND integration_tests yahoo)
       if(TARGET perdif_compare)
@@ -105,7 +124,9 @@ if(BUILD_TESTING)
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -max_walk=10)
         add_test(NAME compare_projection COMMAND perdif_compare projection
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
-        set_tests_properties(compare_free compare_dictionary compare_validation compare_projection
+        add_test(NAME solver_study COMMAND perdif_solvers
+          -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
+        set_tests_properties(compare_free compare_dictionary compare_validation compare_projection solver_study
           PROPERTIES
           ENVIRONMENT "OPENBLAS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
       endif()

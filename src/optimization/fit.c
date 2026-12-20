@@ -6,7 +6,7 @@
 */
 
 #include "optimization/fit.h"
-#include "optimization/projection.h"
+#include "optimization/quadratic.h"
 
 #include <limits.h>
 #include <math.h>
@@ -14,14 +14,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef __APPLE__
-#include <Accelerate/Accelerate.h>
-#else
-#include <cblas.h>
-#endif
-
-enum { GRID_POINTS = 15, MAX_ITERATIONS = 10000 };
 
 struct pd_fit_workspace {
     int rows, steps, n; // candidates, walk lengths, simplex dimension
@@ -45,48 +37,6 @@ const char *perdif_projection_backend(void) {
     return pd_projection_backend();
 }
 
-// Store G = X'X followed by b = -2 X'y. The scalar reference uses a
-// candidate-major design. Short batched fits already have X' in walk order.
-static void quadratic(const double *X, int rows, int n, bool step_major, perdif_loss loss,
-                      double *gram) {
-    const int ld = step_major ? rows : n;
-    cblas_dgemm(CblasRowMajor, step_major ? CblasNoTrans : CblasTrans,
-                step_major ? CblasTrans : CblasNoTrans, n, n, rows, 1.0, X, ld, X, ld,
-                0.0, gram, n);
-
-    // RMSE uses y = [1, 0, ...]. Pairwise fitting uses y = [1, 1, ...].
-    double *b = gram + (size_t)n * n;
-    for (int j = 0; j < n; ++j) {
-        const double *column = X + (step_major ? (size_t)j * rows : (size_t)j);
-        const int stride = step_major ? 1 : n;
-        b[j] = -2.0 * column[0];
-        if (loss == PERDIF_PAIRWISE)
-            for (int i = 1; i < rows; ++i)
-                b[j] -= 2.0 * column[(size_t)i * stride];
-    }
-}
-
-// For a feasible mixture x and g = gradient f(x), convexity bounds the
-// remaining improvement by x'g - min(g). Form differences before summing
-// so a nearly constant gradient cannot produce a negative gap by cancellation.
-static void certificate(const double *gram, const double *b, const double *x,
-                        double *gradient, int n, perdif_diagnostics *d) {
-    double minimum = INFINITY, mass = 0.0, violation = 0.0;
-    for (int i = 0; i < n; ++i) {
-        double g = b[i];
-        for (int j = 0; j < n; ++j)
-            g += 2.0 * gram[(size_t)i * n + j] * x[j];
-        gradient[i] = g;
-        minimum = fmin(minimum, g);
-        mass += x[i];
-        violation = fmax(violation, -x[i]);
-    }
-    d->feasibility = fmax(violation, fabs(mass - 1.0));
-    d->dual_gap = 0.0;
-    for (int j = 0; j < n; ++j)
-        d->dual_gap += x[j] * (gradient[j] - minimum);
-}
-
 // Evaluate residuals using the actual returned step weights. This includes
 // the constant term and avoids subtracting nearly equal quadratic terms.
 static double squared_error(const pd_fit_workspace *w, const double *walks,
@@ -102,75 +52,6 @@ static double squared_error(const pd_fit_workspace *w, const double *walks,
         error += residual * residual;
     }
     return error;
-}
-
-// Minimize x'Gx + b'x over the simplex. Both fitting paths use the same
-// profile-space Gram for the step size, even when the walk space is smaller.
-static perdif_status fit_simplex(double *gram, int n, double *weights,
-                                 perdif_projection mode, perdif_diagnostics *d) {
-    double *b = gram + (size_t)n * n;
-    double *x = b + n;
-    double *next = x + n;
-    double norm_sq = 0.0;
-    for (size_t i = 0; i < (size_t)n * n; i++)
-        norm_sq += gram[i] * gram[i];
-    if (!isfinite(norm_sq))
-        return PERDIF_NUMERICAL_ERROR;
-
-    for (int j = 0; j < n; j++)
-        x[j] = 1.0 / n;
-
-    // Unreachable candidates yield zero curvature. All mixtures then have
-    // the same loss, so keep the uniform starting point.
-    const double step = norm_sq > 0 ? 0.95 / sqrt(norm_sq) : 0;
-    // Only carry an active set between iterations of this fit.
-    uint32_t mask = 0;
-    size_t iterations = 0, hits = 0;
-    double change = 0.0;
-    while (step > 0 && iterations < MAX_ITERATIONS) {
-        cblas_dgemv(CblasRowMajor, CblasNoTrans, n, n, 1.0, gram, n, x, 1, 0.0, next, 1);
-        for (int j = 0; j < n; j++)
-            next[j] = x[j] - step * (2.0 * next[j] + b[j]);
-
-        int reused;
-        change = pd_project(next, x, n, mode, &reused, &mask);
-        hits += reused;
-        ++iterations;
-        double *tmp = x;
-        x = next;
-        next = tmp;
-        if (change <= 1e-6)
-            break;
-    }
-    if (d) {
-        d->iterations = iterations;
-        d->projections_reused = hits;
-        d->max_change = change;
-        d->reason = !iterations ? PERDIF_STOP_ZERO_CURVATURE
-                                : (change <= 1e-6 ? PERDIF_STOP_TOLERANCE : PERDIF_STOP_LIMIT);
-        certificate(gram, b, x, next, n, d);
-    }
-    memcpy(weights, x, (size_t)n * sizeof(*weights));
-    return PERDIF_OK;
-}
-
-// Truncate the reference PageRank and heat-kernel grids, normalizing each
-// profile over steps 0..K. The recurrence for t^k/k! avoids factorial overflow.
-static void profiles(double *basis, int steps, int stride, bool heat) {
-    const double width = (heat ? 10.0 : 1.0) / (GRID_POINTS + 2);
-    for (int j = 0; j < GRID_POINTS; j++) {
-        const double parameter = (heat ? 1.0 : 0.01) + width * j;
-        double weight = heat ? 1.0 : 1.0 - parameter;
-        double sum = 0.0;
-        for (int k = 0; k < steps; k++) {
-            if (k > 0)
-                weight *= heat ? parameter / k : parameter;
-            basis[(size_t)k * stride + j] = weight;
-            sum += weight;
-        }
-        for (int k = 0; k < steps; k++)
-            basis[(size_t)k * stride + j] /= sum;
-    }
 }
 
 // Restrict theta to a single step. Strict comparison breaks ties in favor
@@ -240,9 +121,9 @@ static perdif_status prepare(pd_fit_workspace *w, size_t rows, size_t steps,
         if (!w->basis)
             return PERDIF_OUT_OF_MEMORY;
         if (strategy != PERDIF_HK)
-            profiles(w->basis, w->steps, n, false);
+            pd_profiles(w->basis, w->steps, n, false);
         if (strategy != PERDIF_PPR)
-            profiles(w->basis + (n - GRID_POINTS), w->steps, n, true);
+            pd_profiles(w->basis + (n - GRID_POINTS), w->steps, n, true);
 
         if (!reference && steps < (size_t)n && steps < rows) {
             w->reduced = matrix(steps, steps + 1 + n);
@@ -290,20 +171,6 @@ void pd_fit_free(pd_fit_workspace *w) {
     }
 }
 
-// Transform the small walk-space quadratic using the normalized profiles B.
-// (XB)'(XB) = B'(X'X)B and -2(XB)'y = B'(-2X'y).
-static void transform(pd_fit_workspace *w) {
-    const int s = w->steps, n = w->n;
-    double *linear = w->reduced + (size_t)s * s;
-    double *product = linear + s;
-    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, s, n, s, 1.0,
-                w->reduced, s, w->basis, n, 0.0, product, n);
-    cblas_dgemm(CblasRowMajor, CblasTrans, CblasNoTrans, n, n, s, 1.0,
-                w->basis, n, product, n, 0.0, w->system, n);
-    cblas_dgemv(CblasRowMajor, CblasTrans, s, n, 1.0, w->basis, n, linear, 1, 0.0,
-                w->system + (size_t)n * n, 1);
-}
-
 static perdif_status check_walks(const double *walks, size_t count) {
     for (size_t i = 0; i < count; i++)
         if (!isfinite(walks[i]) || walks[i] < 0.0 || walks[i] > 1.0 + 1e-9)
@@ -347,16 +214,17 @@ static perdif_status run(pd_fit_workspace *w, const double *walks, double *theta
     if (w->scores) {
         cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, n, steps, 1.0,
                     X, steps, w->basis, n, 0.0, w->scores, n);
-        quadratic(w->scores, rows, n, false, w->loss, w->system);
+        pd_quadratic(w->scores, rows, n, false, w->loss, w->system);
     } else if (w->reduced) {
-        quadratic(X, rows, steps, true, w->loss, w->reduced);
-        transform(w);
+        pd_quadratic(X, rows, steps, true, w->loss, w->reduced);
+        pd_transform(steps, n, w->basis, w->reduced, w->system);
     } else {
-        quadratic(X, rows, steps, w->step_major, w->loss, w->system);
+        pd_quadratic(X, rows, steps, w->step_major, w->loss, w->system);
     }
 
     double weights[2 * GRID_POINTS];
-    perdif_status status = fit_simplex(w->system, n, w->basis ? weights : theta, mode, d);
+    perdif_status status = pd_fit_simplex(w->system, n, w->basis ? weights : theta,
+                                          mode, d, NULL);
     if (status != PERDIF_OK)
         return status;
     if (w->basis)

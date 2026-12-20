@@ -101,3 +101,13 @@ $$
 $$
 
 In Free, $x=\theta$, $Q=X^\top X$ and $c=-2X^\top y$. In a dictionary, $x$ holds profile coefficients, $Q=B^\top X^\top XB$ and $c=-2B^\top X^\top y$. The last inequality holds because a linear objective attains its minimum at a vertex of the simplex. The [diagnostics](../DATA.md#fit-diagnostics) sum $x_j(g_j-\min_i g_i)$, report feasibility separately and recompute squared residuals from the returned step weights. The gap estimates potential improvement in training loss, subject to floating-point error. Rank stability requires its own check. Single-best instead certifies the minimum over the enumerated lengths.
+
+## 8. Compare solvers on the same feasible set
+
+The [solver experiment](../benchmark/README.md#experimental-solvers) keeps the same normalized profiles and least-squares objective. It compares the projected-gradient baseline with three alternatives.
+
+- **Gap stopping** checks the current iterate every 16 projections, before taking another step. If the gap is small enough, the fit returns early. The coordinate tolerance and iteration limit can still stop a fit with a larger gap.
+- **Active set** starts with the best individual profile. It adds the profile with minimum gradient, minimizes over the affine span of the selected profiles and moves to the first boundary if that solution would give a negative coefficient. It drops the blocking coordinates and solves again.
+- **Convex hull** works directly with the walk weights $\theta$ in the convex hull of the columns of $B$. It transfers mass between two profiles using an exact line search for the quadratic. The solver forms $G=X^\top X$ and evaluates $B^\top(2G\theta+b)$ without forming $Q$.
+
+The two vertex methods allow exact zero coefficients. Their feasibility and gap checks use the original simplex. Numerically unresolved problems restart from the uniform projected-gradient initialization. A small gap bounds possible **training** improvement. Comparing full-precision test scores and ranks remains essential because the testing history differs and scores can be nearly tied. See pages 10–12 of the [technical report](../output/pdf/perdif-optimizations.pdf) for the derivations and Yahoo results.

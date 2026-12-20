@@ -35,18 +35,27 @@ obj/projection_test: obj/tests/unit/projection.o obj/src/optimization/projection
 obj/api_test: obj/tests/unit/api.o libperdif.a
 obj/quickstart: obj/examples/quickstart.o libperdif.a
 obj/benchmark_run: obj/benchmark/benchmark.o libperdif.a
-obj/benchmark/compare.o: CPPFLAGS += -Icli
+obj/tests/unit/active.o obj/tests/unit/hull.o: CPPFLAGS += -Ibenchmark/solvers
+obj/active_test: obj/tests/unit/active.o obj/benchmark/solvers/active.o
+obj/hull_test: obj/tests/unit/hull.o obj/benchmark/solvers/hull.o
+obj/benchmark/compare.o obj/benchmark/solvers/main.o: CPPFLAGS += -Icli
 perdif_compare: obj/benchmark/compare.o $(CLI) libperdif.a
-obj/fit_test obj/projection_test obj/api_test obj/quickstart obj/benchmark_run perdif_compare:
+perdif_solvers: obj/benchmark/solvers/main.o obj/benchmark/solvers/active.o \
+                obj/benchmark/solvers/hull.o $(CLI) libperdif.a
+TESTS = obj/fit_test obj/projection_test obj/api_test obj/active_test obj/hull_test
+$(TESTS) obj/quickstart obj/benchmark_run perdif_compare perdif_solvers:
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-test: all obj/fit_test obj/projection_test obj/api_test obj/quickstart
+test: all $(TESTS) obj/quickstart perdif_solvers
+	./obj/active_test
+	./obj/hull_test
 	./obj/fit_test
 	./obj/projection_test
 	./obj/api_test
 	./obj/quickstart
 	python3 tests/integration/test_cli.py
 	python3 tests/integration/test_cache.py
+	python3 tests/integration/test_solvers.py
 
 test-yahoo: all
 	OPENBLAS_NUM_THREADS=1 python3 tests/integration/test_yahoo.py
@@ -59,7 +68,7 @@ benchmark: obj/benchmark_run
 
 clean:
 	rm -f obj/src/*/*.[od] obj/cli/*.[od] obj/tests/unit/*.[od] obj/examples/*.[od] obj/benchmark/*.[od]
-	rm -f obj/fit_test obj/projection_test obj/api_test obj/quickstart obj/benchmark_run
-	rm -f libperdif.a $(PROGRAMS) perdif_compare
+	rm -f $(TESTS) obj/quickstart obj/benchmark_run obj/benchmark/solvers/*.[od]
+	rm -f libperdif.a $(PROGRAMS) perdif_compare perdif_solvers
 
 -include $(wildcard obj/*/*.d obj/*/*/*.d)

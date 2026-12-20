@@ -2,7 +2,7 @@
 
 ## Yahoo end-to-end comparison
 
-For a comparison focused on the solver, see [Projection benchmarks](#projection-benchmarks). The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
+See [projection benchmarks](#projection-benchmarks) for equivalent implementations and [experimental solvers](#experimental-solvers) for methods that can change ranks. The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
 
 ```sh
 make -j2
@@ -94,6 +94,62 @@ for method in ppr hk dictionary; do
     ./perdif_compare projection -strategy="$method" -max_walk=3 -bpr_fit
 done
 ```
+
+## Experimental solvers
+
+[Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. The library and `perdif_learn` retain their projected-gradient solver.
+
+| Method | How it fits a user |
+| --- | --- |
+| `baseline` | Phase III projected gradient with automatic projection, a uniform start, a coordinate-change tolerance of `1e-6` and a 10,000-step limit. |
+| `gap` | Also allow a stop every 16 completed projections if the [simplex gap](../docs/method.md#7-verify-projections-and-check-optimality) is at most `--gap-tol` (default `1e-8`). Existing stopping rules still apply. |
+| [`active`](solvers/active.c) | Start at the best profile, add the most violating profile and solve on the resulting face. Drop blocking coordinates. Limit the search to four times the profile count in face solves. |
+| [`hull`](solvers/hull.c) | Start at the best profile and transfer mass between profiles by pairwise Frank–Wolfe steps in walk space. Skip the profile Gram and allow at most 4,096 transfers. |
+
+The two vertex methods allow exact zeros. Both target a gap of `5e-13` in unaveraged squared loss. The driver recomputes the gap from the returned walk weights and requires at most `1e-12` for these methods. It checks nonnegative coefficients and unit mass to `1e-12`. A failed solve or check restarts from the baseline, with the retry included in the time. An all-zero design keeps the uniform mixture. The gap-only method checks the requested bound on **early stops**. Other returns can have a larger gap.
+
+### Run the comparison
+
+```sh
+make -j2 perdif_solvers
+run_perdif_study() {
+    python3 benchmark/solvers.py --cache-dir=data/out/study "$@"
+}
+run_perdif_study --reps 4 --json solvers-m4.json
+run_perdif_study --reps 4 --pairwise --json solvers-pairwise-m4.json
+run_perdif_study --reps 0 --max-walk 10 --json solvers-k10-m4.json
+run_perdif_study --reps 0 --gap-tol 1e-10 --json solvers-tight-m4.json
+run_perdif_study --reps 0 --gap-tol 1e-7 --json solvers-loose-m4.json
+```
+
+For CMake, enable `PERDIF_BUILD_BENCHMARKS` and the CLI, then pass `--bin-dir build`. The [Python driver](solvers.py) accepts `--input-dir PATH`, `--strategy dictionary|ppr|hk` and `--max-walk 1..29`. It defaults to Yahoo Dictionary with three steps and one-hot squared loss. The research baseline always uses the reduced Gram. The library uses this route when the number of lengths is smaller than both the candidate and profile counts, and expands the design otherwise. On the reduced route the driver compares the first block of each model against `perdif_fit_batch` to an absolute weight tolerance of `1e-10`.
+
+**Protocol.** The driver verifies the input manifest when available, requests one BLAS thread and runs one worker. An untimed pass precedes fresh processes with rotating solver order. Use a multiple of four trials to balance positions, or zero to run only the checks. The driver requires all non-timing summaries to match the first pass. The JSON contains the binary and manifest hashes, environment, results, individual samples and medians. The optional input cache sits outside all timers.
+
+- `walk_s` measures shared validation walks and any pairwise row transformation once per block of up to eight users.
+- `fit_s` includes quadratic setup, optimization, recovery of walk weights and the final certificate. `score_s` uses each solver's own weights and the expanded test history.
+- `compute_s` sums the three timers within a trial. It excludes parsing, evaluation, comparisons and file output. Ratios use unrounded medians. These timings cannot be compared directly with Phase III CLI wall times.
+
+**Validation.** The program checks loss differences from candidate residuals against the two gaps. It compares every held-out score and target rank before rounding, including misses and pessimistic ties. Rank changes are measured outcomes. The JSON reports top-10 HR, ARHR and NDCG, changed hit decisions, maximum rank shift, changes in loss and scores, and fallback counts. `users` counts model–user pairs when several models are supplied. `steps` counts projections, face solves or transfers, with any retry projections recorded separately as `fallback_steps`. `vertices` counts nonflat fits accepted at their starting profile. `mean_support` counts positive stored coefficients, including floored entries for projected gradient.
+
+### Phase IV results
+
+The [one-hot](results/solvers-m4.json) and [pairwise](results/solvers-pairwise-m4.json) Dictionary trials used an Apple M4 with 16 GiB of memory, macOS 27.2.1, Apple Clang 21.0.0, the default Make flags and Accelerate. Each row covers 7,307 users and 7,307,000 test scores at three steps.
+
+| Loss | Solver | Median fit | Fit speedup | Median compute | Compute speedup | Changed ranks |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| One-hot | Baseline | 2.683 s | 1.00× | 4.060 s | 1.00× | 0 |
+| One-hot | Gap | 2.660 s | 1.01× | 4.038 s | 1.01× | 2 |
+| One-hot | Active | 0.109 s | 24.53× | 1.470 s | 2.76× | 15 |
+| One-hot | Hull | 0.087 s | 30.78× | 1.442 s | 2.82× | 15 |
+| Pairwise | Baseline | 0.428 s | 1.00× | 1.774 s | 1.00× | 0 |
+| Pairwise | Gap | 0.428 s | 1.00× | 1.772 s | 1.00× | 0 |
+| Pairwise | Active | 0.163 s | 2.62× | 1.501 s | 1.18× | 0 |
+| Pairwise | Hull | 0.130 s | 3.29× | 1.469 s | 1.21× | 0 |
+
+Both new solvers accepted the best single profile for 6,743 users with one-hot loss and 7,306 with pairwise loss. Neither needed a fallback. With one-hot loss the largest score difference was `9.34e-5`, and every changed rank moved by one. No top-10 hit decision changed. With [ten steps](results/solvers-k10-m4.json) the two solvers each changed 37 ranks and NDCG@10 fell from 0.3355365 to 0.3354780 despite lower training loss.
+
+The extra gap test saved 1.29% of projections at `1e-8` on three-step one-hot fits. A [tighter threshold](results/solvers-tight-m4.json) preserved every rank. A [looser threshold](results/solvers-loose-m4.json) moved 51 ranks and changed one top-10 hit. These are observations on one split. Keep the production solver for reproducing earlier results.
 
 ## Recorded Yahoo results for Phases I and II
 
