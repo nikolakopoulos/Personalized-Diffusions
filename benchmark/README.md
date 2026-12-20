@@ -2,7 +2,7 @@
 
 ## Yahoo end-to-end comparison
 
-The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
+For a comparison focused on the solver, see [Projection benchmarks](#projection-benchmarks). The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
 
 ```sh
 make -j2
@@ -45,9 +45,59 @@ Each comparison uses one calling thread. It alternates which path runs first on 
 
 The learner compares all theta and mu entries, then uses each method's own weights and checks every test score. Validation checks every score at each positive walk length. Each comparison also checks the target rank under pessimistic ties, including misses outside the cutoff. The program fails on nonfinite results, changes of rank or a maximum absolute difference above `1e-8`. To examine another case, pass the normal data and strategy options, such as `-input_dir=PATH` or `-bpr_fit`. The comparison always runs both APIs, without writing experiment outputs.
 
-## Recorded Yahoo results
+## Projection benchmarks
 
-The [raw CLI trials](results/yahoo-m4.json) and [full-precision comparisons](results/phases-m4.txt) accompany the [technical report](../output/pdf/perdif-optimizations.pdf). The measurements used the sources in this revision on an Apple M4 with 16 GiB of memory, macOS 27.2.1, Apple Clang 21.0.0, the default Make flags (`-O3 -std=c11`) and Accelerate. Both paths share the scheduler and projected-gradient solver. The reference column uses this build's scalar API with an explicit candidate design. For the history before the changes, see [655f358](https://github.com/nikolakopoulos/Personalized-Diffusions/tree/655f358d1513587b8b396b71cb42299e6461777a).
+The [projection driver](projection.py) isolates the effect of changing the simplex projection. It keeps the same batched graph walks, reduced Gram matrix, projected-gradient iteration, loss, candidates, worker count and cache policy. The three paths run in the **same executable**.
+
+| `-projection` | Threshold search | Explicit SIMD |
+| --- | --- | --- |
+| `baseline` | Full search on every iteration, as in Phase II | No |
+| `reuse` | Verify the previous active set and repeat the search on a miss | No |
+| `auto` | Same verified reuse | NEON on AArch64, SSE2 when available on x86, otherwise portable C |
+
+Build and reproduce the Phase III measurements from the repository root.
+
+```sh
+make -j2 all perdif_compare
+python3 benchmark/projection.py --threads 1 --reps 6 --json projection-m4-1.json
+python3 benchmark/projection.py --threads 10 --reps 6 --json projection-m4-10.json
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+./perdif_compare projection -strategy=dictionary -max_walk=3 -projection=auto
+./perdif_compare projection -strategy=dictionary -max_walk=3 -projection=reuse
+```
+
+The Python driver defaults to Dictionary, squared error and three steps. It verifies the bundled manifest, primes a private cache, then checks each policy with [per-user diagnostics](../DATA.md#fit-diagnostics). Each checked run must hit both cache files. The checks require identical printed metrics, iteration counts and stopping reasons. Absolute tolerances are `1e-12` for printed parameters and numeric diagnostics, relaxed to `1e-10` for the pairwise objective. The number of reused projections may differ. The denominator for reuse is all projected steps, including the first step of every fit.
+
+Timed passes disable diagnostics and optional prediction dumps. Each trial rotates the starting policy, so with six repetitions each policy runs twice in each position. The JSON includes the raw trial order, medians, host architecture, binary and manifest hashes, metadata, timing samples and diagnostic summaries. Use `--reps 0` for correctness checks only. To vary the problem, pass `--strategy ppr`, `--strategy hk`, `--max-walk K`, `--pairwise` or `--input-dir PATH`. Use `--bin-dir build` for CMake.
+
+The two C commands compare the batch baseline directly against each optimized policy. They check per-user stopping, certificates, weights, continuation probabilities and every test score and rank before rounding. Their fit timers **include diagnostics**. Use the Python driver for performance comparisons. CTest also runs the full baseline versus auto comparison when both Yahoo tests and benchmarks are enabled.
+
+### Phase III results
+
+The [one-worker trials](results/projection-m4-1.json), [ten-worker trials](results/projection-m4-10.json) and [full-precision checks](results/projection-comparison-m4.txt) use the Make build with Apple Clang 21.0.0, `-O3 -std=c11` and Accelerate on the same Apple M4. The automatic backend used NEON.
+
+| Workers | Baseline compute | Reuse compute | Auto compute | Compute speedup | Wall speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.458 s | 4.287 s | 4.047 s | 1.60× | 1.54× |
+| 10 | 1.372 s | 1.111 s | 1.027 s | 1.34× | 1.25× |
+
+Speedups compare the unrounded baseline and auto medians within each row. Compute includes training walks, fitting, scoring and evaluation. Median compute gains from NEON alone relative to portable reuse were 1.06× and 1.08×. Their sample ranges overlap. No performance thresholds are used in CI.
+
+The verified set was reused on 10,474,078 of 10,556,709 iterations (99.22%). Of the 7,307 fits, 6,903 met tolerance and 404 reached the iteration limit. The largest reported gap was about `1.93e-7`. These are estimates of possible improvement in the training objective, with the [usual feasibility assumption](../docs/method.md#7-verify-projections-and-check-optimality). Both optimized policies matched the baseline on all 7,307,000 scores and 7,307 ranks before rounding.
+
+The dictionary comparison also passed with OpenBLAS on this Arm machine. As a separate check, we compared the standard and `-save_vals` outputs with a clean build of [Phase II](https://github.com/nikolakopoulos/Personalized-Diffusions/tree/6dfddf63aa22fd5c8722e184d1fee8e34e7753a0) for Dictionary at K = 3. The `.results`, `.theta`, `.mu` and `.pred` files were byte-identical. The addition of projection options changes the TSV metadata.
+
+For the additional pairwise comparisons in the recorded log, use the same BLAS limits and run
+
+```sh
+for method in ppr hk dictionary; do
+    ./perdif_compare projection -strategy="$method" -max_walk=3 -bpr_fit
+done
+```
+
+## Recorded Yahoo results for Phases I and II
+
+The [raw CLI trials](results/yahoo-m4.json) and [full-precision comparisons](results/phases-m4.txt) accompany the [technical report](../output/pdf/perdif-optimizations.pdf). These earlier measurements used the [Phase II code](https://github.com/nikolakopoulos/Personalized-Diffusions/tree/6dfddf63aa22fd5c8722e184d1fee8e34e7753a0) on an Apple M4 with 16 GiB of memory, macOS 27.2.1, Apple Clang 21.0.0, the default Make flags (`-O3 -std=c11`) and Accelerate. Both paths share the scheduler and projected-gradient solver. The reference column uses this build's scalar API with an explicit candidate design. For the history before the changes, see [655f358](https://github.com/nikolakopoulos/Personalized-Diffusions/tree/655f358d1513587b8b396b71cb42299e6461777a).
 
 | Workload | Scalar, text | Batch, text | Batch, warm cache | Batch speedup, text | Combined speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |

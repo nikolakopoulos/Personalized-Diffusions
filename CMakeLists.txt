@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(PerDif VERSION 1.1.0 LANGUAGES C)
+project(PerDif VERSION 1.2.0 LANGUAGES C)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
@@ -8,10 +8,16 @@ option(PERDIF_BUILD_CLI "Build the two command-line programs" ON)
 option(PERDIF_BUILD_EXAMPLES "Build the in-memory C example" ON)
 option(PERDIF_BUILD_BENCHMARKS "Build benchmarks and the CLI comparison tool" OFF)
 
+option(PERDIF_DISABLE_SIMD "Use portable simplex projection kernels" OFF)
 option(PERDIF_TEST_YAHOO "Run the complete Yahoo regression in CTest" OFF)
 
 include(cmake/PerDifCBLAS.cmake)
-add_library(perdif src/sparse/model.c src/diffusion/walk.c src/diffusion/batch.c src/optimization/fit.c)
+set(optimizer_sources src/optimization/fit.c src/optimization/projection.c)
+if(PERDIF_DISABLE_SIMD)
+  set_source_files_properties(src/optimization/projection.c tests/unit/projection.c PROPERTIES
+    COMPILE_DEFINITIONS PERDIF_DISABLE_SIMD)
+endif()
+add_library(perdif src/sparse/model.c src/diffusion/walk.c src/diffusion/batch.c ${optimizer_sources})
 add_library(PerDif::perdif ALIAS perdif)
 set_target_properties(perdif PROPERTIES
   VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
@@ -66,11 +72,17 @@ endif()
 
 if(BUILD_TESTING)
   # Compile the private optimizer here to test it without exporting its symbols.
-  add_executable(test_fit tests/unit/fit.c src/optimization/fit.c)
+  add_executable(test_fit tests/unit/fit.c ${optimizer_sources})
   target_include_directories(test_fit PRIVATE include src)
   target_compile_features(test_fit PRIVATE c_std_11)
   target_link_libraries(test_fit PRIVATE PerDif::CBLAS m)
   add_test(NAME optimizer COMMAND test_fit)
+
+  add_executable(test_projection tests/unit/projection.c src/optimization/projection.c)
+  target_include_directories(test_projection PRIVATE include src)
+  target_compile_features(test_projection PRIVATE c_std_11)
+  target_link_libraries(test_projection PRIVATE m)
+  add_test(NAME projection COMMAND test_projection)
 
   add_executable(test_api tests/unit/api.c)
   target_compile_features(test_api PRIVATE c_std_11)
@@ -91,7 +103,10 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME compare_validation COMMAND perdif_compare mselect
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -max_walk=10)
-        set_tests_properties(compare_free compare_dictionary compare_validation PROPERTIES
+        add_test(NAME compare_projection COMMAND perdif_compare projection
+          -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
+        set_tests_properties(compare_free compare_dictionary compare_validation compare_projection
+          PROPERTIES
           ENVIRONMENT "OPENBLAS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
       endif()
     endif()

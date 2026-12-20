@@ -15,10 +15,12 @@ typedef struct {
     char *legacy_test;
     const char *cache_dir; // Optional, borrowed from argv.
     const char *strategy_name;
+    const char *projection_name;
     perdif_strategy strategy;
     perdif_loss loss;
+    perdif_projection projection;
     size_t k, user_threads, total_threads;
-    bool selection, save_scores, reference;
+    bool selection, save_scores, reference, diagnostics;
 } options_t;
 
 typedef struct {
@@ -42,6 +44,7 @@ typedef struct {
 typedef struct {
     double *theta, *mu, *scores;
     perdif_metrics *metrics; // Per test user or per validation step.
+    perdif_diagnostics *diagnostics; // Optional, per fitted user.
 } result_t;
 
 int run_command(int argc, char **argv, bool selection);

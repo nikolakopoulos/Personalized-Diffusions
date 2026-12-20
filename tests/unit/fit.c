@@ -133,6 +133,94 @@ static void check_workspace(size_t rows, size_t steps) {
     }
 }
 
+// Independently compute the loss and gradient in step coordinates. In the
+// dictionary case, x'B'g equals theta'g, so the profile coefficients are
+// not needed to check the certificate returned in the public diagnostics.
+static void check_certificates(void) {
+    enum { rows = 5, steps = 4 };
+    const double walks[steps * rows] = {
+        0,    0,    0,    0,    0,
+        0.31, 0.22, 0.12, 0.18, 0.13,
+        0.23, 0.05, 0.06, 0.10, 0.08,
+        0.33, 0.23, 0.19, 0.15, 0.01
+    };
+    for (int strategy = PERDIF_FREE; strategy <= PERDIF_DICTIONARY; ++strategy) {
+        for (int loss = PERDIF_RMSE; loss <= PERDIF_PAIRWISE; ++loss) {
+            pd_fit_workspace *w;
+            assert(pd_fit_create(&w, rows, steps, strategy, loss) == PERDIF_OK);
+            double t[steps], grad[steps] = {0};
+            perdif_diagnostics d;
+            assert(pd_fit_run_ex(w, walks, t, PERDIF_PROJECTION_AUTO, &d) == PERDIF_OK);
+            double objective = 0;
+            for (int i = 0; i < rows; ++i) {
+                double row[steps], residual = i == 0 || loss == PERDIF_PAIRWISE ? -1 : 0;
+                for (int k = 0; k < steps; ++k) {
+                    const double *p = walks + k * rows;
+                    row[k] = i && loss == PERDIF_PAIRWISE ? p[0] - p[i] : p[i];
+                    residual += t[k] * row[k];
+                }
+                for (int k = 0; k < steps; ++k)
+                    grad[k] += 2 * row[k] * residual;
+                objective += residual * residual;
+            }
+            assert(fabs(d.objective - objective) < 1e-12);
+            assert(d.feasibility >= 0 && d.feasibility < 1e-12);
+            assert(d.projections_reused <= d.iterations);
+            if (strategy == PERDIF_SINGLE_BEST) {
+                assert(d.reason == PERDIF_STOP_SINGLE_BEST && d.iterations == 0);
+                assert(d.dual_gap == 0 && d.max_change == 0);
+            } else {
+                double dot = 0, low = INFINITY;
+                for (int k = 0; k < steps; ++k) {
+                    dot += t[k] * grad[k];
+                    if (strategy == PERDIF_FREE)
+                        low = fmin(low, grad[k]);
+                }
+                if (strategy != PERDIF_FREE) {
+                    for (int j = 0; j < 30; ++j) {
+                        if ((strategy == PERDIF_PPR && j >= 15) ||
+                            (strategy == PERDIF_HK && j < 15))
+                            continue;
+                        double mass = 0, product = 0;
+                        for (int k = 0; k < steps; ++k) {
+                            double a = j < 15 ? pow(0.01 + j / 17.0, k)
+                                             : pow(1 + 10 * (j - 15) / 17.0, k) / tgamma(k + 1);
+                            product += a * grad[k];
+                            mass += a;
+                        }
+                        low = fmin(low, product / mass);
+                    }
+                }
+                assert(d.dual_gap >= 0 && fabs(d.dual_gap - (dot - low)) < 1e-12);
+            }
+            pd_fit_free(w);
+        }
+    }
+}
+
+static void check_stopping(void) {
+    double t[2];
+    pd_fit_workspace *w;
+    perdif_diagnostics d;
+    assert(pd_fit_create(&w, 2, 2, PERDIF_FREE, PERDIF_RMSE) == PERDIF_OK);
+    const double slow[] = {0.5, 0.25, 0.50001, 0.25};
+    assert(pd_fit_run_ex(w, slow, t, PERDIF_PROJECTION_AUTO, &d) == PERDIF_OK);
+    assert(d.reason == PERDIF_STOP_LIMIT && d.iterations == 10000 && d.max_change > 1e-6);
+    // The second column is the optimum for this nearly flat segment.
+    double best = (1 - 0.50001) * (1 - 0.50001) + 0.25 * 0.25;
+    assert(d.objective > best && d.objective - best <= d.dual_gap + 1e-14);
+
+    const double zeros[4] = {0};
+    assert(pd_fit_run_ex(w, zeros, t, PERDIF_PROJECTION_AUTO, &d) == PERDIF_OK);
+    assert(d.reason == PERDIF_STOP_ZERO_CURVATURE && d.iterations == 0);
+    assert(d.objective == 1 && d.dual_gap == 0 && d.max_change == 0);
+    const double exact[] = {0, 0, 1, 0};
+    assert(pd_fit_run_ex(w, exact, t, PERDIF_PROJECTION_AUTO, &d) == PERDIF_OK);
+    assert(d.reason == PERDIF_STOP_TOLERANCE && d.max_change <= 1e-6);
+    assert(d.iterations && !d.projections_reused && d.objective <= d.dual_gap + 1e-14);
+    pd_fit_free(w);
+}
+
 static void check_errors(void) {
     double walks[] = {0.1, 0.2, 0.3, 0.4};
     double theta[2];
@@ -162,6 +250,8 @@ static void check_errors(void) {
 
 int main(void) {
     check_losses();
+    check_certificates();
+    check_stopping();
     check_unreachable();
     check_dictionaries();
     check_workspace(37, 4);  // reduced for all three dictionaries

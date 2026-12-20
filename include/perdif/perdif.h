@@ -45,6 +45,36 @@ typedef enum {
     PERDIF_PAIRWISE         /**< Squared error on the original pairwise design. */
 } perdif_loss;
 
+/** Simplex projection for batched fitting. The scalar API stays on BASELINE. */
+typedef enum {
+    PERDIF_PROJECTION_AUTO = 0, /**< Verified reuse with SIMD when compiled in. */
+    PERDIF_PROJECTION_BASELINE, /**< Recompute the active set at every iteration. */
+    PERDIF_PROJECTION_REUSE     /**< Verified reuse with portable C kernels. */
+} perdif_projection;
+
+typedef enum {
+    PERDIF_STOP_TOLERANCE = 0,  /**< Maximum coordinate change at most 1e-6. */
+    PERDIF_STOP_LIMIT,          /**< 10,000 iterations without satisfying tolerance. */
+    PERDIF_STOP_ZERO_CURVATURE, /**< Squared Gram norm zero in working precision. */
+    PERDIF_STOP_SINGLE_BEST     /**< Exhaustively compared the individual lengths. */
+} perdif_stop_reason;
+
+/**
+ * One record per user. For dictionaries the simplex variable x is the
+ * profile mixture, for Free it is theta. Diagnostics never control stopping.
+ */
+typedef struct {
+    size_t iterations, projections_reused;
+    perdif_stop_reason reason;
+    double max_change;  /**< Final infinity-norm step, zero if no iterations. */
+    double objective;   /**< Full sum of squared residuals for the selected loss. */
+    double dual_gap;    /**< x'gradient - min(gradient), zero for the discrete optimum. */
+    double feasibility; /**< max(abs(sum(x) - 1), max_j(-x[j])). */
+} perdif_diagnostics;
+
+/** Static name of the compiled AUTO backend for 15 and 30 coordinates. */
+PERDIF_API const char *perdif_projection_backend(void);
+
 typedef struct {
     const uint64_t *ids;
     size_t count;
@@ -148,6 +178,18 @@ PERDIF_API perdif_status perdif_fit_batch(
     const perdif_model *model, perdif_workspace *workspace,
     const perdif_query *queries, size_t count, perdif_strategy strategy,
     perdif_loss loss, double *theta, double *mu);
+
+/**
+ * Same layout as perdif_fit_batch, with an explicit projection policy.
+ * Pass NULL or count caller-owned diagnostic records. The default batch
+ * function is equivalent to AUTO with NULL diagnostics. Reuse is local to
+ * a single user's iterations. Other simplex sizes use the baseline.
+ */
+PERDIF_API perdif_status perdif_fit_batch_ex(
+    const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *queries, size_t count, perdif_strategy strategy,
+    perdif_loss loss, double *theta, double *mu, perdif_projection projection,
+    perdif_diagnostics *diagnostics);
 
 /** Mix walks using count × (K + 1) weights. Return count × r scores.
  * Set candidates to {NULL, 0} for every request to return count × n_nodes

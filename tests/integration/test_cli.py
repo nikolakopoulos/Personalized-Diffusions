@@ -53,6 +53,14 @@ class PerDif(unittest.TestCase):
             rows = csv.DictReader(f, delimiter="\t")
             return {row["key"]: row["value"] for row in rows}
 
+    def diagnostics(self):
+        with (self.params / "cycle.model.diagnostics.tsv").open() as f:
+            rows = csv.DictReader(f, delimiter="\t")
+            self.assertEqual(rows.fieldnames, ["user", "iterations", "projections_reused",
+                                              "reason", "max_change", "objective",
+                                              "dual_gap", "feasibility"])
+            return list(rows)
+
     def test_known_walk_lengths_and_scores(self):
         text = self.command("learn", "-max_walk=3", "-save_vals", "-usr_threads=20")
         # Users 1 and 2 reach their target at the first step, user 3 at the second.
@@ -69,6 +77,8 @@ class PerDif(unittest.TestCase):
         self.assertEqual(run["strategy"], "single-best")
         self.assertEqual(run["model_0"], "cycle.model")
         self.assertEqual(run["save_vals"], "1")
+        self.assertEqual((run["projection"], run["diagnostics"]), ("auto", "0"))
+        self.assertFalse((self.params / "cycle.model.diagnostics.tsv").exists())
 
     def test_explicit_paths_and_isolated_runs(self):
         dataset = self.data.rename(self.root / "read only")
@@ -123,9 +133,7 @@ class PerDif(unittest.TestCase):
                     self.command("learn", *args, "-usr_threads=1")
                     self.assertEqual(theta, matrix(self.params / "cycle.model.theta"))
 
-    def test_batch_and_partial_tail_match_reference(self):
-        # Repeat the three fixture users across one full batch and a tail.
-        n = 11
+    def repeat_users(self, n):
         for name in ("R.csr", "R_full.csr"):
             path = self.data / name
             rows = path.read_text().splitlines()
@@ -138,6 +146,10 @@ class PerDif(unittest.TestCase):
             path.write_text("".join(
                 " ".join(f"{u + 1} {row[u % 3]}" for u in range(n)) + "\n" for row in rows))
 
+    def test_batch_and_partial_tail_match_reference(self):
+        # Repeat the three fixture users across one full batch and a tail.
+        n = 11
+        self.repeat_users(n)
         for loss, flags in (("rmse", []), ("pairwise", ["-bpr_fit"])):
             with self.subTest(loss=loss):
                 args = ["-usr_threads=1", "-strategy=free", "-max_walk=3", "-save_vals", *flags]
@@ -153,13 +165,53 @@ class PerDif(unittest.TestCase):
                     self.assertEqual((reference / name).read_bytes(), (batch / name).read_bytes(),
                                      name)
 
+    def test_projection_modes_and_diagnostics(self):
+        self.repeat_users(11)
+        args = ["-strategy=dictionary", "-max_walk=3", "-usr_threads=2", "-save_vals"]
+        self.command("learn", *args)
+        files = (self.params / "cycle.model.theta", self.params / "cycle.model.mu",
+                 self.pred / "w0.pred", self.pred / "cycle.model.results")
+        expected = [path.read_bytes() for path in files]
+        for mode in ("baseline", "reuse", "auto"):
+            with self.subTest(mode=mode):
+                self.command("learn", *args, "-projection=" + mode, "-diagnostics")
+                meta = self.metadata(self.out / "learn.tsv")
+                self.assertEqual((meta["projection"], meta["diagnostics"]), (mode, "1"))
+                backends = ("neon", "sse2", "portable") if mode == "auto" else ("portable",)
+                self.assertIn(meta["projection_backend"], backends)
+                self.assertEqual(expected, [path.read_bytes() for path in files])
+                rows = self.diagnostics()
+                self.assertEqual([int(r["user"]) for r in rows], list(range(11)))
+                for i, row in enumerate(rows):
+                    self.assertEqual(row["reason"], "tolerance")
+                    reused = int(row["projections_reused"])
+                    self.assertEqual(reused > 0, mode != "baseline")
+                    self.assertLess(reused, int(row["iterations"]))
+                    self.assertTrue(0 <= float(row["max_change"]) <= 1e-6)
+                    self.assertTrue(0 <= float(row["feasibility"]) < 1e-12)
+                    self.assertTrue(0 <= float(row["dual_gap"]) < 1e-6)
+                    self.assertTrue(0 < float(row["objective"]) < 1)
+                    self.assertAlmostEqual(float(row["objective"]), float(rows[i % 3]["objective"]),
+                                           delta=1e-12)
+
+    def test_diagnostics_without_iterations(self):
+        self.command("learn", "-max_walk=1", "-diagnostics")
+        rows = self.diagnostics()
+        self.assertEqual([float(row["objective"]) for row in rows], [0, 0, 1])
+        for row in rows:
+            self.assertEqual(row["reason"], "single-best")
+            self.assertEqual(int(row["iterations"]), 0)
+            self.assertEqual(float(row["dual_gap"]), 0)
+
     def test_benchmark_correctness_checks(self):
-        run = subprocess.run(
-            [sys.executable, ROOT / "benchmark/yahoo.py", "--bin-dir", BIN,
-             "--input-dir", self.data, "--reps", "0", "--check-scores"],
-            cwd=self.root, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        for script, flag in (("yahoo.py", "--check-scores"), ("projection.py", "--pairwise")):
+            with self.subTest(script=script):
+                run = subprocess.run(
+                    [sys.executable, "-B", ROOT / "benchmark" / script, "--bin-dir", BIN,
+                     "--input-dir", self.data, "--reps", "0", flag],
+                    cwd=self.root, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_selection_needs_no_test_data(self):
         (self.data / "TestSet.csr").unlink()
@@ -210,16 +262,24 @@ class PerDif(unittest.TestCase):
         (self.data / "selected_item_models/cycle.model").write_text("\n" * 6)
         # All unseen candidates tie at zero. Rank 11 is outside the cutoff.
         (self.data / "TestSet.csr").write_text("1 3 2 6 3 2\n" + "1 4 2 1 3 1\n" * 10)
-        text = self.command("learn", "-strategy=free")
+        text = self.command("learn", "-strategy=free", "-diagnostics")
         self.assertIn("HR=0.0000  ARHR=0.0000  NDCG=0.0000", text)
         for row in matrix(self.params / "cycle.model.theta"):
             self.assertTrue(all(math.isfinite(x) for x in row))
+        for row in self.diagnostics():
+            self.assertEqual(row["reason"], "zero-curvature")
+            self.assertEqual(int(row["iterations"]), 0)
+            self.assertEqual(float(row["objective"]), 1)
 
     def test_bad_inputs(self):
         for arg in ("-max_walk=0", "-max_walk=2xyz", "-usr_threads=-3", "-strategy=slow",
-                    "-dataset=missing", "-dataset=..", "extra"):
+                    "-dataset=missing", "-dataset=..", "-projection=", "-projection=fast", "extra"):
             with self.subTest(arg=arg):
                 self.command("learn", arg, success=False)
+        for arg in ("-projection=auto", "-projection=baseline", "-diagnostics"):
+            self.command("mselect", arg, success=False)
+            self.command("learn", "-reference", arg, success=False)
+            self.command("learn", arg, "-reference", success=False)
         self.command("mselect", "-max_walk=2", "-save_vals", success=False)
         for value in ("1 1 2 1\n", "1 1 2 1 3 99\n", "1 1 2 1 2 1\n",
                       "1 1 2 5 3 6\n", "1 4 2 5 3 6\n"):

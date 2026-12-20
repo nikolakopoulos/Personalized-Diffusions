@@ -1,0 +1,33 @@
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+reference=baseline projection=auto changed_stops=0 max_abs_objective=0 max_abs_dual_gap=0 max_abs_change=0 max_abs_feasibility=0
+reference_fit_s=6.661461003 batch_fit_s=3.849254003 reference_score_s=0.775929001 batch_score_s=0.774517995
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+reference=baseline projection=reuse changed_stops=0 max_abs_objective=0 max_abs_dual_gap=0 max_abs_change=0 max_abs_feasibility=0
+reference_fit_s=5.913216002 batch_fit_s=3.762265004 reference_score_s=0.683550999 batch_score_s=0.680304996
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+ppr pairwise
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+reference=baseline projection=auto changed_stops=0 max_abs_objective=0 max_abs_dual_gap=0 max_abs_change=0 max_abs_feasibility=0
+reference_fit_s=1.085311997 batch_fit_s=1.119370005 reference_score_s=0.844199002 batch_score_s=0.832806997
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+hk pairwise
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+reference=baseline projection=auto changed_stops=0 max_abs_objective=0 max_abs_dual_gap=0 max_abs_change=0 max_abs_feasibility=0
+reference_fit_s=1.370037005 batch_fit_s=1.305506997 reference_score_s=0.865998995 batch_score_s=0.867241002
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+dictionary pairwise
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+users=7307 items=3312 models=1 k=3
+reference=baseline projection=auto changed_stops=0 max_abs_objective=0 max_abs_dual_gap=0 max_abs_change=0 max_abs_feasibility=0
+reference_fit_s=1.611191995 batch_fit_s=1.394135998 reference_score_s=0.816582004 batch_score_s=0.818647005
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0

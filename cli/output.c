@@ -58,6 +58,32 @@ static void write_matrix(output_t out, const double *values, size_t rows, size_t
     close_output(out);
 }
 
+static const char *reason_name(perdif_stop_reason reason) {
+    switch (reason) {
+    case PERDIF_STOP_TOLERANCE:
+        return "tolerance";
+    case PERDIF_STOP_LIMIT:
+        return "limit";
+    case PERDIF_STOP_ZERO_CURVATURE:
+        return "zero-curvature";
+    case PERDIF_STOP_SINGLE_BEST:
+        return "single-best";
+    }
+    fail("Unknown fitting stop reason: %d", (int)reason);
+}
+
+static void write_diagnostics(output_t out, const perdif_diagnostics *rows, size_t users) {
+    fputs("user\titerations\tprojections_reused\treason\tmax_change\tobjective\tdual_gap\t"
+          "feasibility\n", out.file);
+    for (size_t i = 0; i < users; ++i) {
+        const perdif_diagnostics *d = &rows[i];
+        fprintf(out.file, "%zu\t%zu\t%zu\t%s\t%.17g\t%.17g\t%.17g\t%.17g\n", i,
+                d->iterations, d->projections_reused, reason_name(d->reason), d->max_change,
+                d->objective, d->dual_gap, d->feasibility);
+    }
+    close_output(out);
+}
+
 static void write_test(const char *dir, const char *name, size_t users,
                        const perdif_metrics *metrics) {
     output_t out = open_output(dir, name, ".results");
@@ -155,6 +181,10 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
         write_text(f, "test_file", data->test_path);
         fprintf(f, "test_candidates\t%zu\nstrategy\t%s\nloss\t%s\n", data->test.count,
                 o->strategy_name, o->loss == PERDIF_RMSE ? "rmse" : "pairwise");
+        write_text(f, "projection", o->projection_name);
+        write_text(f, "projection_backend",
+                   o->projection == PERDIF_PROJECTION_AUTO ? perdif_projection_backend() : "portable");
+        fprintf(f, "diagnostics\t%d\n", o->diagnostics);
     } else if (o->save_scores) {
         fprintf(f, "validation_step\t%d\n", VALIDATION_STEP);
     }
@@ -181,6 +211,9 @@ void write_results(const options_t *o, const dataset_t *data, const result_t *re
         if (!o->selection) {
             write_matrix(open_output(params, name, ".theta"), r->theta, data->n_users, o->k + 1);
             write_matrix(open_output(params, name, ".mu"), r->mu, data->n_users, o->k);
+            if (r->diagnostics)
+                write_diagnostics(open_output(params, name, ".diagnostics.tsv"), r->diagnostics,
+                                  data->n_users);
             write_test(scores, name, data->n_users, r->metrics);
         }
         if (o->save_scores) {
