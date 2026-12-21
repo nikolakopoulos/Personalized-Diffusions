@@ -70,6 +70,12 @@ One row per user in ID order. Each pair is an item ID followed by a weight. PerD
 
 User 1 has seen items 1 and 3. User 2 has seen item 2.
 
+### Reuse training walks
+
+By default, `perdif_learn` starts a separate walk on `R_full.csr`. Add `-reuse_walks` to use the [paired algorithm](docs/method.md#10-reuse-training-walks) for a one-item update. The user must have exactly the items in `R.csr` plus their first candidate in `CV.csr`. Their order can change. Other valid histories use ordinary test scoring. This option requires batched learning and works with both solvers. Model selection and `-reference` do not accept it.
+
+The command groups users by validation target for computation and writes all outputs in the original order. It records `reuse_walks=1` in `learn.tsv` when enabled. Roundoff can affect the last digits of scores. To reproduce the original arithmetic, omit the flag.
+
 ### Validation and test candidates
 
 Each pair is a **user ID followed by an item ID**. Every row lists all users in ascending order. The first row contains one target per user. Each subsequent row supplies one negative per user. Include at least one negative and never reuse the target as a negative. Keep candidates outside the corresponding history (`R.csr` for validation, `R_full.csr` for testing).
@@ -98,7 +104,7 @@ Both programs create their output directory and its subdirectories as needed. Ea
 
 The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`. Enabling `-cache_inputs` adds `cache_inputs=1`. An explicit `-traversal=push|pull|auto` adds `traversal` and requires batch mode. The default is push. An explicit `-input_threads=N` records the requested budget as `input_threads`.
 
-Use `-profile` with either command for one extra line on standard output. Profiling leaves output files unchanged.
+Use `-profile` with either command to print timing details on standard output. Profiling leaves output files unchanged.
 
 | Fields | Meaning |
 | --- | --- |
@@ -106,6 +112,8 @@ Use `-profile` with either command for one extra line on standard output. Profil
 | `source`, `payload`, `validation` | Total seconds spent checking candidate source files, verifying and decoding cache payloads, and checking splits. The first two exclude text parsing and cache writes. These timings can overlap. |
 | `split_workers`, `checksum_workers` | Split readers including the caller, and auxiliary source checks actually launched. These are counts. |
 | `fit`, `score`, `evaluate` | Summed worker seconds for training walks and optimization, scoring, and ranking including any score copies. For model selection `fit` is zero and `score` covers validation walks. |
+
+With `-reuse_walks`, `fit` includes combined fitting and scoring and `score` is zero. The additional `Reuse` line counts user–model pairs. `applied` counts scores returned by reuse, `history` counts incompatible updates scored from scratch and `tie` counts possible target ties scored again using the full history. The three counts sum to the number of users times the number of models.
 
 Use the ordinary input and compute time lines for elapsed times. Summing the per-worker measurements can double-count concurrent work.
 

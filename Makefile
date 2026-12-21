@@ -58,6 +58,7 @@ test: all $(TESTS) obj/quickstart perdif_solvers perdif_compare obj/benchmark_ru
 	python3 tests/integration/test_solvers.py
 	python3 tests/integration/test_hull_benchmark.py
 	python3 tests/integration/test_systems.py
+	python3 tests/integration/test_reuse.py
 
 test-yahoo: all
 	OPENBLAS_NUM_THREADS=1 python3 tests/integration/test_yahoo.py

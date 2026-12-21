@@ -256,6 +256,50 @@ done
 
 The [four comparisons](results/candidate-checks-m4.txt) found zero maximum differences in fitted weights, continuation probabilities and 7,307,000 test scores per run. All 7,307 target ranks agreed in every run.
 
+## Training walk reuse
+
+[Phase VI](../output/pdf/perdif-optimizations.pdf#page=20) compares ordinary test scoring and `-reuse_walks` in one executable. The [driver](reuse.py) uses the Yahoo Dictionary fit, automatic traversal, four input threads and one BLAS thread. Each worker count gets six paired trials with a warm cache. Each pair alternates which mode goes first. All timed launches omit profiling and prediction files.
+
+```sh
+make -j2 all perdif_compare
+python3 benchmark/reuse.py --threads 1 4 10 --reps 6 --json reuse.json
+```
+
+The first launch builds a private cache. Untimed profiles compare saved parameters, per-user metrics, prediction files and ranks against the first fresh profile in original user order. Scores may move by one unit in the last printed decimal place plus conversion roundoff. Ranks must match. Timed runs check the other outputs and cache hits after each launch. Use `--reps 0` for checks only, `--max-walk K` to change the horizon, `--pairwise` for the alternative loss and `--solver projected` for the default solver.
+
+### Phase VI results
+
+The [36 timed launches and profiles](results/reuse-m4.json) used three steps, one-hot loss and the hull solver on the same M4 and build configuration as the parallel input study. All times are medians in milliseconds. Compute includes grouping, fitting, scoring, evaluation and restoration of user order. Wall time also includes process startup, cache reads and output. Speedups divide the unrounded fresh median by the reuse median.
+
+| Workers | Fresh compute | Reuse compute | Speedup | Fresh wall | Reuse wall | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 533.3 | 410.7 | 1.30× | 576.6 | 452.1 | 1.28× |
+| 4 | 149.9 | 115.0 | 1.30× | 191.2 | 155.9 | 1.23× |
+| 10 | 94.7 | 73.0 | 1.30× | 135.7 | 113.0 | 1.20× |
+
+All 7,307 histories qualified. In 645 complete groups, eight users shared one added-item walk. The extra training landings occupied 250 KiB per worker. Scarce repeated items, frequent replays or longer walks can reduce the benefit. Inspect the [profile counters](../DATA.md#outputs) on your data.
+
+### Verify reuse before rounding
+
+The [C comparator](compare.c) checks both public paths on the same grouped queries, independently of the CLI output checks. It fails on any change to weights, continuations or target ranks, any nonfinite difference or a maximum absolute score error above `1e-12`. The kernel timers omit grouping, input and output. Use the driver above for wall time.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+cache=$(mktemp -d)
+for solver in hull projected; do
+  for loss in '' '-bpr_fit'; do
+    ./perdif_compare reuse -strategy=dictionary -max_walk=3 -solver="$solver" \
+      $loss -traversal=auto -input_threads=4 -cache_dir="$cache" -cache_inputs
+  done
+done
+for k in 1 10; do
+  ./perdif_compare reuse -strategy=dictionary -max_walk="$k" -solver=hull \
+    -traversal=auto -input_threads=4 -cache_dir="$cache" -cache_inputs
+done
+```
+
+In [six comparisons](results/reuse-checks-m4.txt), all 43,842 target ranks matched and the largest absolute difference across 43,842,000 scores was `1.041e-17` or less. The [tie safeguard](../docs/method.md#10-reuse-training-walks) returned fresh scores for 227 users at one step and six users in each three-step pairwise comparison. All other rows used the combined walks.
+
 ## Experimental solvers
 
 [Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).

@@ -84,6 +84,7 @@ The commands process up to eight users together. Each worker reuses its walk buf
 - Add `-cache_inputs` alongside `-cache_dir` to [reuse parsed models and histories](DATA.md#cache-models-and-histories).
 - Use `-input_threads=4` to [load and check candidates concurrently](DATA.md#load-candidates-in-parallel) in the learner, or `-input_threads=2` for model selection. The default is serial loading.
 - Try `-traversal=auto` for walks that reach most items after a few steps. It builds one [incoming index](docs/library.md#choose-a-traversal) per model and chooses a direction at each step. The default `push` needs less memory.
+- Add `-reuse_walks` to [reuse training walks](DATA.md#reuse-training-walks) when the only new item in a test history is the validation target. The learner shares that item's walk across users and scores other histories from scratch.
 - Use `-profile` to [time loading, fitting, scoring and evaluation](DATA.md#outputs). Use `-reference` to compare the default fit with the scalar implementation.
 - Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
 
@@ -96,6 +97,8 @@ In the [parallel loading benchmark](benchmark/README.md#parallel-candidate-loadi
   -cache_dir=data/out/yahoo-cache -cache_inputs -input_threads=4 -traversal=auto -profile \
   -output_dir=data/out/hull-auto
 ```
+
+With profiling off, adding `-reuse_walks` to this configuration cut median wall time from **577 to 452 ms** with one compute worker and **136 to 113 ms** with ten in the [Phase VI benchmark](benchmark/README.md#training-walk-reuse). All 7,307 target ranks matched fresh scoring. Scores can differ by roundoff. The flag is optional and the default remains a fresh test walk.
 
 ## Inspect convergence
 

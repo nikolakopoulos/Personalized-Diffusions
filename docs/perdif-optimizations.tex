@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, fitting, input caching and adaptive graph traversal},
+ pdfsubject={Batched walks, fitting, input caching, traversal and training walk reuse},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -77,6 +77,7 @@ The optional hull solver in version 1.3 cut one-worker wall time from 4.24 to
 1.66 seconds on the three-step one-hot task. Fifteen of 7,307 ranks changed.
 In a separate study with the hull solver fixed, caching matrices and choosing
 the traversal direction per step cut one-worker wall time by 26\% with no rank changes.
+Reusing training walks later saved 23\% of compute time at one, four and ten workers.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -113,6 +114,8 @@ measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 \textbf{IV. Compare solvers.} Pages 10--14 cover the experiments and production hull option.
 
 \textbf{V. Profile the learner.} Pages 15--19 cover caching, graph traversal and parallel input.
+
+\textbf{VI. Reuse training walks.} Pages 20--21 derive and measure a one-item update.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -1259,10 +1262,139 @@ compares weights and metrics on every launch. For both solvers and both
 losses, four input threads with auto matched serial text input with push on
 all 7,307,000 full-precision scores and 7,307 ranks per comparison.
 
-\subsection{Outlook  /  Phase VI}
-The learner still starts a fresh test walk. Phase VI will study whether
-training walks can be reused when the history gains one item. The comparison
-should measure extra storage, elapsed time and changes in target ranks.
+\subsection{What remains after input?}
+With ten workers and four input threads, loading takes about a fifth of
+wall time. The learner still propagates each user's entire history twice.
+The next study changes how it computes the second walk.
 
 \where[Reproduction]{See \code{benchmark/README.md} and the candidate results in \code{benchmark/results/}.}
+\newpage
+\section{Reusing the training walk}
+Phase VI exploits a property of the evaluation split. Returning the
+validation target to a user's history adds one item. If the item graph
+stays fixed, a walk from that item supplies the entire correction.
+
+\subsection{One new interaction}
+Let $H$ contain $h$ distinct items and let $v\notin H$ be the validation
+target. Write $p_0$ for the uniform distribution on $H$, $p_k=(P^\top)^k p_0$
+and $d_k=(P^\top)^k e_v$. The new seed is uniform on $H\cup\{v\}$.
+Linearity gives, for every step including zero,
+\[
+ p_k^{\rm test}=(P^\top)^k\frac{h p_0+e_v}{h+1}
+               =\frac{h}{h+1}\,p_k+\frac{1}{h+1}\,d_k .
+\]
+Let $T$ select test candidates in their supplied order. For the original
+fitted weights $\theta$, the returned scores are
+\[
+ s_{\rm test}=\frac{h}{h+1}\sum_{k=0}^K \theta_k\,T p_k
+             +\frac{1}{h+1}\sum_{k=0}^K \theta_k\,T d_k .
+\]
+\blockstart
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily,
+ box/.style={draw=Rule,rounded corners=2pt,minimum height=.90cm,align=center},
+ arr/.style={-{Stealth[length=2mm]},line width=.7pt,draw=Slate}]
+\node[box,minimum width=3cm] (p) at (0,.65) {Training walk $p_k$};
+\node[box,minimum width=3cm] (d) at (0,-.85) {Item walk $d_k$};
+\node[box,minimum width=3.3cm] (fit) at (4.5,1.43) {Fit on validation};
+\node[box,minimum width=3.3cm] (base) at (4.5,.06) {Store $T p_k$};
+\node[box,minimum width=3.3cm] (delta) at (4.5,-1.22) {Gather $T d_k$};
+\node[box,minimum width=3.15cm,minimum height=1.35cm,fill=Pale] (out) at (9.55,.06)
+ {Weight and add\\test scores};
+\draw[arr] (p.east) -- ++(.6,0) |- (fit.west);
+\draw[arr] (p.east) -- ++(.6,0) |- (base.west);
+\draw[arr] (d.east) -- ++(.6,0) |- (delta.west);
+\draw[arr] (base) -- (out);
+\draw[arr] (fit.east) -| node[pos=.26,above,text=Teal] {$\theta$} (out.north);
+\draw[arr] (delta.east) -| (out.south);
+\end{tikzpicture}
+\blockend
+\note{Figure 9.}{Only the validation candidates enter the fit. The two candidate
+lists may differ in size, order and membership. Both walks use the same graph.}
+
+\subsection{Which queries can share work?}
+The seeded training state gives a membership test. Require $h+1$ distinct
+test items, each in $H$ or equal to $v$. That proves set equality even when
+the order changes. All 7,307 Yahoo histories qualify, although only 127
+place $v$ last. Other valid histories start from the full test seed.
+
+The learner packs groups of eight by validation target and keeps the
+remaining users in input order. When all eight qualify with the same $v$,
+one scalar walk supplies the correction for the group. Mixed groups use
+the usual batched traversal. Each user's fit, candidate order and output
+row stay independent.
+
+\subsection{Storage per worker}
+The scorer needs $T p_k$ before it knows $\theta$. For $r$ test candidates,
+a block of eight therefore needs $8(K+1)r$ extra doubles. With $K=3$ and
+$r=1{,}000$ the buffer occupies 250\,KiB per worker. The item walk uses the
+existing propagation buffers. The CLI builds a user permutation with two
+temporary counters per item. No walk needs to be kept across batches.
+
+\where{Version 1.5 adds \code{perdif\_fit\_score\_batch} in \code{src/diffusion/batch.c}.
+Use \code{-reuse\_walks} to enable grouping in \code{cli/run.c}.}
+
+\newpage
+\section{Does reuse pay off?}
+On Yahoo, reuse reduced median compute time by about \textbf{23\%} at each
+worker count. Of 7,307 users, 5,160 shared the added-item walk in 645 groups.
+The comparison includes grouping and restoring output order.
+
+\subsection{Same fit, two ways to score}
+We fixed Dictionary, $K=3$, one-hot loss, the hull solver, automatic
+traversal, four input threads and one BLAS thread. Both modes used the same
+executable and warm cache on the Apple M4 described on page~5.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{\textbf{Compute (ms)}} &
+ \multicolumn{3}{c}{\textbf{Wall time (ms)}}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+\textbf{Workers} & \textbf{Fresh} & \textbf{Reuse} & \textbf{Speedup} &
+ \textbf{Fresh} & \textbf{Reuse} & \textbf{Speedup}\\
+\midrule
+1  & 533.3 & 410.7 & $1.30\times$ & 576.6 & 452.1 & $1.28\times$\\
+4  & 149.9 & 115.0 & $1.30\times$ & 191.2 & 155.9 & $1.23\times$\\
+10 &  94.7 &  73.0 & $1.30\times$ & 135.7 & 113.0 & $1.20\times$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 16.}{Six pairs of fresh launches per worker count with alternating
+order. Ratios use unrounded medians. Separate profiles checked saved weights,
+scores and ranks in original user order. The 36 timed runs omitted score files.}
+
+\subsection{Roundoff and the target rank}
+If a different item's score lies within $2\times10^{-12}$ of the target,
+we rerun the full test batch and use fresh scores for the affected rows.
+This threshold is a heuristic. The original ranking rule still counts every
+negative that equals or exceeds the target.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+\textbf{Solver} & \textbf{Loss} & $K$ & \textbf{Rows replayed} &
+ \textbf{Max.\ $|\Delta s|$} & \textbf{Ranks changed}\\
+\midrule
+Hull & One-hot  &  1 & 227 & $5.20\times10^{-18}$ & 0\\
+Hull & One-hot  &  3 &   0 & $8.67\times10^{-18}$ & 0\\
+Hull & Pairwise &  3 &   6 & $8.67\times10^{-18}$ & 0\\
+Projected & One-hot  & 3 & 0 & $8.67\times10^{-18}$ & 0\\
+Projected & Pairwise & 3 & 6 & $8.67\times10^{-18}$ & 0\\
+Hull & One-hot  & 10 &   0 & $1.04\times10^{-17}$ & 0\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 17.}{Each comparison used identical grouped queries and checked
+7,307,000 scores before text formatting. All weights and continuation probabilities
+agreed exactly. Replay counts include only users whose scores were replaced.}
+
+\subsection{When to enable reuse}
+Repeated targets help most. Long walks can spread a single item's mass
+across the graph, and frequent replays add work. Use \code{-profile} to
+check eligibility and replay counts. Fresh scoring remains the default.
+
+\where[Reproduction]{Run \code{python3 benchmark/reuse.py --reps 6 --json reuse.json}.
+See \code{benchmark/README.md} for \code{perdif\_compare reuse} and the raw results.}
 \end{document}

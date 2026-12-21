@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(PerDif VERSION 1.4.0 LANGUAGES C)
+project(PerDif VERSION 1.5.0 LANGUAGES C)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
@@ -114,7 +114,7 @@ if(BUILD_TESTING)
   endif()
   if(PERDIF_BUILD_CLI)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-    set(integration_tests cli cache hull_benchmark systems)
+    set(integration_tests cli cache hull_benchmark systems reuse)
     if(TARGET perdif_solvers)
       list(APPEND integration_tests solvers)
     endif()
@@ -134,10 +134,13 @@ if(BUILD_TESTING)
         add_test(NAME compare_traversal COMMAND perdif_compare traversal
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3
           -solver=hull -traversal=auto)
+        add_test(NAME compare_reuse COMMAND perdif_compare reuse
+          -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3
+          -solver=hull -traversal=auto)
         add_test(NAME solver_study COMMAND perdif_solvers
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
         set_tests_properties(compare_free compare_dictionary compare_validation
-          compare_projection compare_hull compare_traversal solver_study
+          compare_projection compare_hull compare_traversal compare_reuse solver_study
           PROPERTIES
           ENVIRONMENT "OPENBLAS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
       endif()

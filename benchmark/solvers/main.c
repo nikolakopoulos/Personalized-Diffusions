@@ -213,6 +213,8 @@ int main(int argc, char **argv) {
     if (!isfinite(tolerance) || tolerance <= 0 || (tol && *end))
         fail("Invalid PERDIF_GAP_TOL");
     options_t o = parse_options(argc, argv, false);
+    if (o.reuse_walks)
+        fail("-reuse_walks only applies to perdif_learn");
     if (o.solver_name)
         fail("-solver only applies to perdif_learn");
     if (o.k >= DIM || (o.strategy != PERDIF_DICTIONARY && o.strategy != PERDIF_PPR &&

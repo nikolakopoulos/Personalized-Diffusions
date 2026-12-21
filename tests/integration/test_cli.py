@@ -167,6 +167,67 @@ class PerDif(unittest.TestCase):
                     self.assertEqual((reference / name).read_bytes(), (batch / name).read_bytes(),
                                      name)
 
+    def test_reuse_walks_and_fallbacks(self):
+        # User 1 adds validation out of order. User 2 ties at 0.25 after
+        # one step. User 3 has no additional item in the test history.
+        (self.data / "R_full.csr").write_text("2 1 1 1\n4 1 5 1\n4 1\n")
+        (self.data / "selected_item_models/cycle.model").write_text(
+            MODEL.replace("6 1\n", "6 0.5 1 0.5\n"))
+        self.repeat_users(26)
+        args = ["-max_walk=1", "-save_vals", "-diagnostics", "-usr_threads=2", "-profile"]
+        self.assertNotIn("Reuse ", self.command("learn", *args))
+        meta = self.metadata(self.out / "learn.tsv")
+        self.assertNotIn("reuse_walks", meta)
+        expected = {p: p.read_bytes() for p in self.out.rglob("*") if p.is_file()
+                    and p.name != "learn.tsv"}
+        text = self.command("learn", *args, "-reuse_walks")
+        self.assertIn("Reuse applied=9 history=8 tie=9", text.splitlines())
+        self.assertIn(" score=0.000000000 ", text)
+        self.assertEqual(self.metadata(self.out / "learn.tsv"), dict(meta, reuse_walks="1"))
+        self.assertEqual(expected, {p: p.read_bytes() for p in expected})
+
+    def test_reuse_walks_preserves_user_and_model_order(self):
+        # Interleaved targets pack into three homogeneous batches, a mixed
+        # batch and a singleton. Histories vary even within each target.
+        n = 33
+        self.repeat_users(n)
+        for name in ("R.csr", "R_full.csr"):
+            path = self.data / name
+            rows = path.read_text().splitlines()
+            for u in range(1, n, 2):
+                rows[u] += f" {(6, 3, 5)[u % 3]} 1"
+            path.write_text("\n".join(rows) + "\n")
+        (self.data / "selected_item_models/reverse.model").write_text(
+            "6 1\n1 1\n2 1\n3 1\n4 1\n5 1\n")
+        args = ["-max_walk=3", "-save_vals", "-diagnostics", "-strategy=dictionary",
+                "-traversal=auto", "-bpr_fit"]
+        for solver in ("projected", "hull"):
+            with self.subTest(solver=solver):
+                fresh = self.root / solver / "fresh"
+                reuse = self.root / solver / "reuse"
+                self.command("learn", *args, "-solver=" + solver, "-usr_threads=1",
+                             f"-output_dir={fresh}")
+                text = self.command("learn", *args, "-solver=" + solver, "-reuse_walks",
+                                    "-num_threads=4", f"-output_dir={reuse}")
+                self.assertNotIn("Reuse ", text)
+                meta = self.metadata(fresh / "learn.tsv")
+                self.assertEqual(self.metadata(reuse / "learn.tsv"),
+                                 dict(meta, workers="4", reuse_walks="1"))
+                for i, model in enumerate(("cycle.model", "reverse.model")):
+                    self.assertEqual(meta[f"model_{i}"], model)
+                    for name in (f"model_parameters/{model}.theta", f"model_parameters/{model}.mu",
+                                 f"model_parameters/{model}.diagnostics.tsv",
+                                 f"predictions/{model}.results"):
+                        self.assertEqual((fresh / name).read_bytes(), (reuse / name).read_bytes(),
+                                         name)
+                    expected = matrix(fresh / f"predictions/w{i}.pred")
+                    actual = matrix(reuse / f"predictions/w{i}.pred")
+                    self.assertEqual([len(row) for row in actual], [4] * n)
+                    for row, ref in zip(actual, expected):
+                        for score, value in zip(row, ref):
+                            # A last-place change is possible in ten-decimal text.
+                            self.assertAlmostEqual(score, value, delta=1.01e-10)
+
     def test_projection_modes_and_diagnostics(self):
         self.repeat_users(11)
         args = ["-strategy=dictionary", "-max_walk=3", "-usr_threads=2", "-save_vals"]
@@ -367,7 +428,7 @@ class PerDif(unittest.TestCase):
                     "-dataset=missing", "-dataset=..", "-projection=", "-projection=fast", "extra"):
             with self.subTest(arg=arg):
                 self.command("learn", arg, success=False)
-        for arg in ("-projection=auto", "-projection=baseline", "-diagnostics"):
+        for arg in ("-projection=auto", "-projection=baseline", "-diagnostics", "-reuse_walks"):
             self.command("mselect", arg, success=False)
             self.command("learn", "-reference", arg, success=False)
             self.command("learn", arg, "-reference", success=False)
