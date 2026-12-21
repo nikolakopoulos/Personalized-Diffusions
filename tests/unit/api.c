@@ -221,6 +221,66 @@ static void test_batch_fit(void) {
     perdif_model_free(m);
 }
 
+static void test_traversal(void) {
+    // Source 0 has a self-loop and nonadjacent parallel edges. Sinks 4 and 5
+    // collect mass from several sources, while item 6 is completely isolated.
+    enum { n = 7, edges = 11, users = 11, k = 5 };
+    const uint64_t offsets[] = {0, 4, 7, 8, 11, 11, 11, 11};
+    const uint64_t ids[] = {2, 1, 0, 2, 5, 4, 3, 4, 4, 5, 2};
+    const double weights[] = {3, 2, 0.5, 1, 2, 3, 2, 4, 1, 4, 2};
+    perdif_model *legacy;
+    OK(perdif_model_create(&legacy, n, edges, offsets, ids, weights));
+    perdif_model *m = legacy;
+    INVALID(perdif_model_create_ex(&m, n, edges, offsets, ids, weights, (perdif_traversal)-1));
+    assert(!m);
+    INVALID(perdif_model_create_ex(&m, 1, 1, (uint64_t[]){0, 1}, (uint64_t[]){1},
+                                   (double[]){1}, PERDIF_TRAVERSAL_PULL));
+    perdif_workspace *w;
+    OK(perdif_workspace_create(&w, n, k));
+
+    // A sparse full block followed by a dense scalar or three-lane tail.
+    const perdif_items sparse[] = {ITEMS(0), ITEMS(6)};
+    const perdif_items tail[] = {ITEMS(0, 1, 2, 3), ITEMS(1, 3), ITEMS(0, 1, 2, 3, 6)};
+    const perdif_items all = ITEMS(4, 0, 2, 1, 5, 3, 6), held_out = ITEMS(4, 5, 5);
+    perdif_query query[users], fit[users];
+    for (size_t i = 0; i < users; ++i) {
+        perdif_items h = i < 8 ? sparse[i % 2] : tail[i - 8];
+        query[i] = (perdif_query){h, all};
+        fit[i] = (perdif_query){h, held_out};
+    }
+    double walks[users * (k + 1) * n], theta[users * (k + 1)], scores[users * n];
+    double actual[users * (k + 1) * n];
+    for (size_t count = 9; count <= users; count += 2) {
+        OK(perdif_walks_batch(legacy, w, query, count, walks));
+        OK(perdif_fit_batch(legacy, w, fit, count, PERDIF_DICTIONARY, PERDIF_RMSE, theta, NULL));
+        OK(perdif_score_batch(legacy, w, query, count, theta, scores));
+        for (int mode = PERDIF_TRAVERSAL_PUSH; mode <= PERDIF_TRAVERSAL_AUTO; ++mode) {
+            OK(perdif_model_create_ex(&m, n, edges, offsets, ids, weights, mode));
+            OK(perdif_walks_batch(m, w, query, count, actual));
+            for (size_t i = 0; i < count * (k + 1) * n; ++i)
+                near(actual[i], walks[i]);
+            OK(perdif_fit_batch(m, w, fit, count, PERDIF_DICTIONARY, PERDIF_RMSE, actual, NULL));
+            for (size_t i = 0; i < count * (k + 1); ++i)
+                near(actual[i], theta[i]);
+            OK(perdif_score_batch(m, w, query, count, theta, actual));
+            for (size_t i = 0; i < count * n; ++i)
+                near(actual[i], scores[i]);
+            perdif_model_free(m);
+        }
+    }
+    // With no edges the incoming index may have no payload at all.
+    OK(perdif_model_create_ex(&m, n, 0, (uint64_t[n + 1]){0}, NULL, NULL, PERDIF_TRAVERSAL_PULL));
+    OK(perdif_walks_batch(m, w, query, users, actual));
+    for (size_t i = 0; i < users; ++i) {
+        const double *first = actual + i * (k + 1) * n;
+        for (size_t j = n; j < (k + 1) * n; ++j)
+            near(first[j], first[j % n]);
+    }
+    perdif_model_free(m);
+    perdif_model_free(legacy);
+    perdif_workspace_free(w);
+}
+
 static void test_hull_fit(size_t k) {
     // Item 0 splits mass between two absorbing items. Item 3 cannot reach
     // either. K=1 uses the walk Gram, K=31 the explicit profile design.
@@ -409,6 +469,7 @@ int main(void) {
     test_batch_scoring(1);
     test_batch_scoring(31);
     test_batch_fit();
+    test_traversal();
     test_hull_fit(1);
     test_hull_fit(31);
     test_batch_errors();

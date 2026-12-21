@@ -45,6 +45,13 @@ typedef enum {
     PERDIF_PAIRWISE         /**< Squared error on the original pairwise design. */
 } perdif_loss;
 
+/** Direction of batched graph traversal. Scalar calls always push. */
+typedef enum {
+    PERDIF_TRAVERSAL_PUSH = 0, /**< Outgoing CSR, skipping inactive sources (default). */
+    PERDIF_TRAVERSAL_PULL,     /**< Gather each destination from a stable incoming index. */
+    PERDIF_TRAVERSAL_AUTO      /**< Choose per step using sampled active edge coverage. */
+} perdif_traversal;
+
 /** Simplex projection for batched fitting. The scalar API stays on BASELINE. */
 typedef enum {
     PERDIF_PROJECTION_AUTO = 0, /**< Verified reuse with SIMD when compiled in. */
@@ -110,6 +117,15 @@ PERDIF_API const char *perdif_strerror(perdif_status status);
 PERDIF_API perdif_status perdif_model_create(
     perdif_model **out, size_t n_items, size_t nnz, const uint64_t *offsets,
     const uint64_t *columns, const double *weights);
+
+/**
+ * As perdif_model_create, with an explicit traversal policy. PULL and AUTO
+ * build one additional read-only incoming index per model. Singleton batches
+ * still use scalar propagation. The original constructor selects PUSH.
+ */
+PERDIF_API perdif_status perdif_model_create_ex(
+    perdif_model **out, size_t n_items, size_t nnz, const uint64_t *offsets,
+    const uint64_t *columns, const double *weights, perdif_traversal traversal);
 
 /**
  * Optional user-item walk. Build a new independent model with n_users user

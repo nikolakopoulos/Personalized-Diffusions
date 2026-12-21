@@ -139,6 +139,78 @@ export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 
 [Full-precision results](results/hull-comparison-m4.txt) cover 7,307,000 scores per comparison. With one-hot loss and three steps, 15 Dictionary and 14 heat-kernel target ranks moved, each by one place. PageRank ranks and all three pairwise runs matched. No target crossed the top-ten cutoff. At ten steps the Dictionary one-hot run changed 37 ranks and NDCG@10 fell from 0.3355365 to 0.3354780. The results describe this split and build. See [the report](../output/pdf/perdif-optimizations.pdf#page=13) for the acceptance checks and the two solver layouts.
 
+## Input caching and traversal
+
+[systems.py](systems.py) runs the production Dictionary learner with three steps, one-hot loss, the hull solver and one BLAS thread. Use the same executable for all cases. From the repository root, run
+
+```sh
+make -j2
+python3 benchmark/systems.py --threads 1 2 4 6 8 10 --reps 4 --json systems.json
+```
+
+Use `--bin-dir build` with CMake, `--input-dir PATH` for other inputs and `--reps 0` for the cache build and correctness passes alone. Each requested worker count gets four modes.
+
+| Mode | Warm cache | Traversal |
+| --- | --- | --- |
+| `candidates` | Candidates only | Push |
+| `push` | Candidates, histories and models | Push |
+| `auto` | Candidates, histories and models | Automatic |
+| `pull` | Candidates, histories and models | Pull |
+
+The first launch builds all cache entries with push. Its `cold` times and the total cache size in bytes are recorded separately. Cold refers to an empty application cache. The driver leaves the operating system file cache alone. Every subsequent launch must hit each requested cache.
+
+One `-profile` pass per mode records elapsed seconds for loading models, histories and candidates, then summed worker seconds for fitting, scoring and evaluation. Worker times can overlap. At the first worker count these passes also compare every saved test score and replayed target rank at CLI precision against the candidate-only push run. All other runs, including the cache build and timed trials, must match that run's printed weights, continuation probabilities and per-user and mean metrics exactly.
+
+Each timed trial launches four fresh processes with profiling and score output disabled. The starting mode rotates by one position per trial. Multiples of four balance the order. The JSON includes requested and actual worker counts, platform, executable and input manifest hashes, checks, phase profiles, raw samples and medians for input, computation and end-to-end wall time.
+
+### Phase V results
+
+The [raw trials](results/systems-m4.json) used Apple Clang 21.0.0, the default Make flags (`-O3 -std=c11`), Accelerate and macOS 27.2.1 on a 10-core Apple M4 with 16 GiB of memory. The first launch took 1.497 s wall time with one worker, including 0.631 s of input and cache construction. The following medians exclude this launch. Compare columns within this study because the earlier solver study used a separate set of runs.
+
+| Workers | Candidates only, push (s) | All inputs, push (s) | All inputs, pull (s) | All inputs, auto (s) | Wall speedup, first vs last |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.867 | 0.851 | 0.737 | 0.639 | 1.36× |
+| 2 | 0.498 | 0.483 | 0.423 | 0.372 | 1.34× |
+| 4 | 0.332 | 0.310 | 0.290 | 0.260 | 1.28× |
+| 6 | 0.292 | 0.275 | 0.248 | 0.224 | 1.31× |
+| 8 | 0.275 | 0.257 | 0.231 | 0.204 | 1.35× |
+| 10 | 0.261 | 0.238 | 0.213 | 0.202 | 1.29× |
+
+At ten workers, adding the history and model caches reduced median input time from 102 to 79 ms with push fixed. Switching from push to auto with all inputs cached reduced median compute time from 140 to 101 ms. Use the unprofiled medians for scaling. The first worker count's profile includes copying saved scores in the evaluation phase.
+
+### Compare traversals at full precision
+
+`perdif_compare traversal` loads one copy of the split from text with push and another with the requested input and traversal options. Both sides use the same batch solver and loss. The default comparison uses automatic traversal and projected gradient. A rank change or an absolute difference above `1e-12` in any weight, continuation probability or candidate score fails the command.
+
+```sh
+make -j2 perdif_compare
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+for mode in auto pull; do
+  for solver in hull projected; do
+    for loss in '' '-bpr_fit'; do
+      ./perdif_compare traversal -strategy=dictionary -solver="$solver" \
+        -max_walk=3 $loss -traversal="$mode" -cache_dir=data/out/yahoo-cache -cache_inputs
+    done
+  done
+done
+```
+
+All [eight comparisons](results/traversal-checks-m4.txt) agreed exactly on 7,307,000 scores and 7,307 ranks each. Use the [systems driver](systems.py) for timings. The C comparison alternates paths within each block and holds both data copies in memory.
+
+### Isolate graph traversal
+
+```sh
+make obj/benchmark_run
+./obj/benchmark_run --traversal 4096 16 128 5
+./obj/benchmark_run --traversal 65536 16 64 2
+./obj/benchmark_run --traversal 65536 16 64 6
+./obj/benchmark_run --traversal 65536 64 64 6
+```
+
+The CMake executable is `perdif_benchmark`. All three policies use the same synthetic graph and four-item histories described below. The benchmark times one construction per model, keeps all three models resident, warms each once, then rotates the policy order over five trials on one thread. Each trial times one batched walk over the users. Outside the timer it compares all candidate probabilities from step zero through *K* with the initial push result, requiring finite values and a maximum absolute error of `1e-12`.
+
+The [synthetic runs](results/traversal-m4.txt) show why push remains the default. At 65,536 items and degree 16, two steps took about 3.8 ms with either push or auto, while auto added 4.6 ms of construction. Six steps took 52.4 ms with push and 44.1 ms with auto. The [report](../output/pdf/perdif-optimizations.pdf#page=15) explains the index size and direction choice.
+
 ## Experimental solvers
 
 [Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).

@@ -87,6 +87,24 @@ perdif_workspace_free(work);
 
 Keep the same user order in `train` and `test`. Reuse the workspace for further calls before freeing it. Internally the library processes up to eight queries at a time. Training storage is created on demand and reused while the candidate count, strategy and loss stay the same. Share model data freely. Keep workspaces and outputs private to each caller. On any error discard the outputs of that call. The workspace remains reusable.
 
+### Choose a traversal
+
+With version 1.4 or later, use `find_package(PerDif 1.4 CONFIG REQUIRED)` to call the extended constructor. It accepts the same outgoing CSR arrays and an additional `perdif_traversal` argument.
+
+```c
+perdif_model *model = NULL;
+perdif_status status = perdif_model_create_ex(&model, n, nnz, offsets, columns, weights,
+                                               PERDIF_TRAVERSAL_AUTO);
+```
+
+| Policy | Work per batched step | When to try it |
+| --- | --- | --- |
+| `PERDIF_TRAVERSAL_PUSH` | Scan source rows and scatter only from active rows | Short walks, sparse reachability or limited memory. Also the behavior of `perdif_model_create`. |
+| `PERDIF_TRAVERSAL_PULL` | Gather incoming contributions once per destination | Compare dense walks with push on a particular graph. |
+| `PERDIF_TRAVERSAL_AUTO` | Estimate active edge coverage and choose a direction at every step | Repeated batches on graphs where walks spread quickly. |
+
+For nonempty graphs, pull and auto build a stable incoming index once per model. Its arrays add `8 × (n + 1) + 16 × nnz` bytes for 64-bit indices and doubles, plus a fixed amount of bookkeeping. The index is immutable, shared across workers and released with the model. Construction returns `PERDIF_OUT_OF_MEMORY` if allocation fails. Scalar calls, one-query tails and models returned by `perdif_model_bipartite` use push. See the [method](method.md#6-share-work-across-users) and [measurements](../benchmark/README.md#input-caching-and-traversal).
+
 ### Fitting diagnostics and projection options
 
 Version 1.2 adds `perdif_fit_batch_ex`. It takes two more arguments after `mu`, a `perdif_projection` policy and an optional caller-owned array of *n* `perdif_diagnostics` records. The following call fills `diagnostics[j]` for `train[j]` using the same workspace and arrays as above.

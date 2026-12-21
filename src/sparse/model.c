@@ -14,6 +14,12 @@ size_t perdif_model_size(const perdif_model *model) {
 
 void perdif_model_free(perdif_model *model) {
     if (model) {
+        if (model->incoming) {
+            free(model->incoming->offsets);
+            free(model->incoming->sources);
+            free(model->incoming->weights);
+            free(model->incoming);
+        }
         free(model->offsets);
         free(model->columns);
         free(model->weights);
@@ -40,12 +46,64 @@ static perdif_model *allocate_model(size_t n, size_t nnz) {
     return m;
 }
 
+// Fill each destination in original CSR order so every summation, even
+// across repeated edges, sees the same sequence of terms. Use the offsets
+// as insertion cursors, then restore the starts without a scratch array.
+static int build_incoming(perdif_model *m, perdif_traversal policy) {
+    size_t nnz = m->offsets[m->n];
+    pd_incoming *in = m->incoming = calloc(1, sizeof(*in));
+    if (!in)
+        return 0;
+    in->offsets = calloc(m->n + 1, sizeof(*in->offsets));
+    in->sources = malloc(nnz * sizeof(*in->sources));
+    in->weights = malloc(nnz * sizeof(*in->weights));
+    if (!in->offsets || !in->sources || !in->weights)
+        return 0;
+    for (size_t j = 0; j < nnz; ++j)
+        ++in->offsets[m->columns[j] + 1];
+    for (size_t i = 1; i <= m->n; ++i)
+        in->offsets[i] += in->offsets[i - 1];
+    for (size_t i = 0; i < m->n; ++i) {
+        for (size_t j = m->offsets[i]; j < m->offsets[i + 1]; ++j) {
+            size_t pos = in->offsets[m->columns[j]]++;
+            in->sources[pos] = i;
+            in->weights[pos] = m->weights[j];
+        }
+    }
+    for (size_t i = m->n; i; --i)
+        in->offsets[i] = in->offsets[i - 1];
+    in->offsets[0] = 0;
+
+    // Sample uniformly across edges, giving hubs proportional weight.
+    if (policy == PERDIF_TRAVERSAL_AUTO) {
+        size_t count = nnz < PD_EDGE_SAMPLES ? nnz : PD_EDGE_SAMPLES;
+        in->samples = count;
+        size_t row = 0;
+        for (size_t s = 0; s < count; ++s) {
+            size_t edge = (nnz / count) * s + (nnz % count) * s / count + (nnz / count) / 2;
+            while (m->offsets[row + 1] <= edge)
+                ++row;
+            in->source[s] = row;
+        }
+    }
+    return 1;
+}
+
 perdif_status perdif_model_create(perdif_model **out, size_t n, size_t nnz,
                                   const uint64_t *offsets, const uint64_t *columns,
                                   const double *weights) {
+    return perdif_model_create_ex(out, n, nnz, offsets, columns, weights, PERDIF_TRAVERSAL_PUSH);
+}
+
+perdif_status perdif_model_create_ex(perdif_model **out, size_t n, size_t nnz,
+                                     const uint64_t *offsets, const uint64_t *columns,
+                                     const double *weights, perdif_traversal traversal) {
     if (!out)
         return PERDIF_INVALID_ARGUMENT;
     *out = NULL;
+    if (traversal != PERDIF_TRAVERSAL_PUSH && traversal != PERDIF_TRAVERSAL_PULL &&
+        traversal != PERDIF_TRAVERSAL_AUTO)
+        return PERDIF_INVALID_ARGUMENT;
     if (!n || n >= SIZE_MAX / sizeof(uint64_t) || nnz > SIZE_MAX / sizeof(double) ||
         !offsets || (nnz && (!columns || !weights)) || offsets[0] || offsets[n] != nnz)
         return PERDIF_INVALID_ARGUMENT;
@@ -82,6 +140,10 @@ perdif_status perdif_model_create(perdif_model **out, size_t n, size_t nnz,
     }
     for (size_t i = 0; i < n; ++i)
         m->stay[i] = 1.0 - m->stay[i] / max_sum;
+    if (nnz && traversal != PERDIF_TRAVERSAL_PUSH && !build_incoming(m, traversal)) {
+        perdif_model_free(m);
+        return PERDIF_OUT_OF_MEMORY;
+    }
     *out = m;
     return PERDIF_OK;
 

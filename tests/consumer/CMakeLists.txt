@@ -1,7 +1,7 @@
 # A downstream project. Configure only against the installed package.
 cmake_minimum_required(VERSION 3.18)
 project(PerDifConsumer LANGUAGES C)
-find_package(PerDif 1.3 CONFIG REQUIRED)
+find_package(PerDif 1.4 CONFIG REQUIRED)
 add_executable(consumer ../../examples/quickstart.c)
 target_compile_features(consumer PRIVATE c_std_11)
 target_link_libraries(consumer PRIVATE PerDif::perdif)
@@ -10,7 +10,7 @@ add_test(NAME installed_api COMMAND consumer)
 set_tests_properties(installed_api PROPERTIES
   PASS_REGULAR_EXPRESSION "Unseen items: 2 [(]0.50[)], 3 [(]0.00[)]")
 
-# Exercise the public solver API through the installed header and target.
+# Exercise the public solver and traversal APIs through the installed header and target.
 add_executable(consumer_api ../unit/api.c)
 target_compile_features(consumer_api PRIVATE c_std_11)
 target_link_libraries(consumer_api PRIVATE PerDif::perdif m)

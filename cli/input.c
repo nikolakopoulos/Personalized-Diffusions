@@ -22,12 +22,6 @@ typedef struct {
     size_t capacity, row, length;
 } reader_t;
 
-typedef struct {
-    size_t rows, nnz;
-    uint64_t *offsets, *columns;
-    double *weights;
-} matrix_t;
-
 static void *resize(void *array, size_t count, size_t size) {
     void *result = realloc(array, product(count, size));
     if (!result)
@@ -84,17 +78,28 @@ static double read_weight(reader_t *r) {
     return weight;
 }
 
+static char *cache_path(const char *dir, const char *source) {
+    const char *name = strrchr(source, '/');
+    return dir ? join_path(dir, name ? name + 1 : source, ".pdc") : NULL;
+}
+
 // Preserve blank rows in item models. Histories are implicit, so parse
 // their weights to check the format but retain only the item IDs.
-static matrix_t read_matrix(const char *path, bool weighted) {
+static matrix_t read_matrix(const char *path, bool weighted, const char *cache) {
+    matrix_t matrix = {.weighted = weighted, .source_hash = CACHE_HASH_INIT};
+    if (cache && read_matrix_cache(cache, path, &matrix)) {
+        matrix.hit = true;
+        return matrix;
+    }
     reader_t r = reader(path);
-    matrix_t matrix = {0};
     size_t rows = 64, edges = 256;
     matrix.offsets = allocate(rows + 1, sizeof(*matrix.offsets));
     matrix.columns = allocate(edges, sizeof(*matrix.columns));
     if (weighted)
         matrix.weights = allocate(edges, sizeof(*matrix.weights));
     while (read_row(&r)) {
+        if (cache)
+            matrix.source_hash = cache_hash(matrix.source_hash, r.line, r.length);
         if (r.row > rows) {
             rows = product(rows, 2);
             matrix.offsets = resize(matrix.offsets, rows + 1, sizeof(*matrix.offsets));
@@ -120,15 +125,33 @@ static matrix_t read_matrix(const char *path, bool weighted) {
     return matrix;
 }
 
+// Publish only after the same model or split checks used on a cache hit.
+static void finish_matrix(char *cache, const char *path, const matrix_t *matrix) {
+    if (!cache)
+        return;
+    if (!matrix->hit)
+        write_matrix_cache(cache, matrix);
+    fprintf(stderr, "%s cache %s: %s\n", matrix->weighted ? "Model" : "History",
+            matrix->hit ? "hit" : "wrote", path);
+    free(cache);
+}
+
 static int compare_models(const void *a, const void *b) {
     const item_model_t *x = a, *y = b;
     return strcmp(x->name, y->name);
 }
 
-static void load_models(dataset_t *data, const char *directory) {
+static void load_models(dataset_t *data, const char *directory, const options_t *options) {
     DIR *dir = opendir(directory);
     if (!dir)
         fail("%s: %s", directory, strerror(errno));
+    char *cache_dir = NULL;
+    if (options->cache_inputs) {
+        // Model file names may be shared by the two commands.
+        const char *kind = options->selection ? "validation" : "selected";
+        cache_dir = join_path(options->cache_dir, kind, "");
+        ensure_directory(cache_dir);
+    }
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(dir);
@@ -141,7 +164,8 @@ static void load_models(dataset_t *data, const char *directory) {
         if (name[0] == '.' || !strstr(name, ".model"))
             continue;
         char *path = join_path(directory, name, "");
-        matrix_t m = read_matrix(path, true);
+        char *cache = cache_path(cache_dir, path);
+        matrix_t m = read_matrix(path, true, cache);
         if (data->n_items && data->n_items != m.rows)
             fail("%s: item models must have the same number of rows", path);
         data->n_items = m.rows;
@@ -151,16 +175,18 @@ static void load_models(dataset_t *data, const char *directory) {
         item->name = strdup(name);
         if (!item->name)
             fail("Cannot allocate model name");
-        perdif_status status =
-            perdif_model_create(&item->model, m.rows, m.nnz, m.offsets, m.columns, m.weights);
+        perdif_status status = perdif_model_create_ex(&item->model, m.rows, m.nnz, m.offsets,
+                                                      m.columns, m.weights, options->traversal);
         if (status != PERDIF_OK)
             fail("%s: %s", path, perdif_strerror(status));
+        finish_matrix(cache, path, &m);
         free(m.weights);
         free(m.columns);
         free(m.offsets);
         free(path);
     }
     closedir(dir);
+    free(cache_dir);
     if (!data->n_models)
         fail("%s: no item models found (expected .model in filename)", directory);
     // Stable model ordering for tied metrics and saved prediction files.
@@ -176,7 +202,7 @@ static void load_candidates(split_t *split, const char *path, size_t users, size
     size_t capacity = 0;
     while (read_row(&r)) {
         if (source_hash)
-            *source_hash = candidate_hash(*source_hash, r.line, r.length);
+            *source_hash = cache_hash(*source_hash, r.line, r.length);
         if (r.row > capacity) {
             capacity = capacity ? product(capacity, 2) : 8;
             for (size_t u = 0; u < users; ++u)
@@ -200,16 +226,22 @@ static void load_candidates(split_t *split, const char *path, size_t users, size
 }
 
 static split_t load_split(dataset_t *data, const char *ratings, const char *candidates,
-                          const char *cache_dir) {
-    matrix_t history = read_matrix(ratings, false);
+                          const options_t *options) {
+    double start = options->profile ? seconds() : 0;
+    char *history_cache = options->cache_inputs ? cache_path(options->cache_dir, ratings) : NULL;
+    matrix_t history = read_matrix(ratings, false, history_cache);
     if (data->n_users && history.rows != data->n_users)
         fail("%s: user count differs from the training matrix", ratings);
     data->n_users = history.rows;
     split_t split = {.offsets = history.offsets, .items = history.columns};
-    const char *name = strrchr(candidates, '/');
-    char *cache = cache_dir ? join_path(cache_dir, name ? name + 1 : candidates, ".pdc") : NULL;
+    if (options->profile) {
+        double now = seconds();
+        data->history_seconds += now - start;
+        start = now;
+    }
+    char *cache = cache_path(options->cache_dir, candidates);
     bool hit = cache && read_candidate_cache(cache, candidates, &split, data->n_users, data->n_items);
-    uint64_t source_hash = CANDIDATE_HASH_INIT;
+    uint64_t source_hash = CACHE_HASH_INIT;
     if (!hit)
         load_candidates(&split, candidates, data->n_users, data->n_items, cache ? &source_hash : NULL);
 
@@ -238,6 +270,14 @@ static split_t load_split(dataset_t *data, const char *ratings, const char *cand
         fprintf(stderr, "Candidate cache %s: %s\n", hit ? "hit" : "wrote", candidates);
         free(cache);
     }
+    if (options->profile) {
+        double now = seconds();
+        data->candidate_seconds += now - start;
+        start = now;
+    }
+    finish_matrix(history_cache, ratings, &history);
+    if (options->profile)
+        data->history_seconds += seconds() - start;
     return split;
 }
 
@@ -246,14 +286,17 @@ dataset_t load_dataset(const options_t *options) {
     const char *dir = options->input_dir;
     const char *models = options->selection ? "CV_item_models" : "selected_item_models";
     char *path = join_path(dir, models, "");
-    load_models(&data, path);
+    double start = options->profile ? seconds() : 0;
+    load_models(&data, path, options);
+    if (options->profile)
+        data.model_seconds = seconds() - start;
     free(path);
 
     char *ratings = join_path(dir, "R.csr", "");
     char *cv = join_path(dir, "CV.csr", "");
     if (options->cache_dir)
         ensure_directory(options->cache_dir);
-    data.train = load_split(&data, ratings, cv, options->cache_dir);
+    data.train = load_split(&data, ratings, cv, options);
     free(ratings);
     free(cv);
     if (!options->selection) {
@@ -268,7 +311,7 @@ dataset_t load_dataset(const options_t *options) {
             if (!data.test_path)
                 fail("Cannot allocate test path");
         }
-        data.test = load_split(&data, full, data.test_path, options->cache_dir);
+        data.test = load_split(&data, full, data.test_path, options);
         free(full);
     }
     printf("Loaded %zu users, %zu items, %zu model(s) from %s\n", data.n_users, data.n_items,

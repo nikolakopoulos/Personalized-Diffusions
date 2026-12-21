@@ -45,17 +45,19 @@ TESTS = obj/fit_test obj/projection_test obj/api_test obj/active_test obj/hull_t
 $(TESTS) obj/quickstart obj/benchmark_run perdif_compare perdif_solvers:
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-test: all $(TESTS) obj/quickstart perdif_solvers
+test: all $(TESTS) obj/quickstart perdif_solvers perdif_compare obj/benchmark_run
 	./obj/active_test
 	./obj/hull_test
 	./obj/fit_test
 	./obj/projection_test
 	./obj/api_test
 	./obj/quickstart
+	./obj/benchmark_run --traversal 128 8 17 3
 	python3 tests/integration/test_cli.py
 	python3 tests/integration/test_cache.py
 	python3 tests/integration/test_solvers.py
 	python3 tests/integration/test_hull_benchmark.py
+	python3 tests/integration/test_systems.py
 
 test-yahoo: all
 	OPENBLAS_NUM_THREADS=1 python3 tests/integration/test_yahoo.py

@@ -187,6 +187,10 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
     write_text(f, "kernels", o->reference ? "reference" : "batch");
     if (o->cache_dir)
         write_text(f, "cache_dir", o->cache_dir);
+    if (o->cache_inputs)
+        write_text(f, "cache_inputs", "1");
+    if (o->traversal_name)
+        write_text(f, "traversal", o->traversal_name);
     if (!o->selection) {
         write_text(f, "test_file", data->test_path);
         fprintf(f, "test_candidates\t%zu\nstrategy\t%s\nloss\t%s\n", data->test.count,

@@ -81,8 +81,18 @@ In the [Yahoo benchmark](benchmark/README.md#production-hull-solver) with three 
 The commands process up to eight users together. Each worker reuses its walk buffers and fitting workspace. The learner accumulates test scores only for the requested candidates. The [batch C API](docs/library.md#batch-queries) also supports full-catalog scoring.
 
 - Add `-cache_dir=data/out/yahoo-cache` to reuse [parsed candidate lists](DATA.md#reuse-candidate-lists). The first run builds the cache. Later runs check the original files for changes.
-- Add `-reference` to compare the default fit with the scalar implementation. This mode uses the original projection and stopping rules.
+- Add `-cache_inputs` alongside `-cache_dir` to [reuse parsed models and histories](DATA.md#cache-models-and-histories).
+- Try `-traversal=auto` for walks that reach most items after a few steps. It builds one [incoming index](docs/library.md#choose-a-traversal) per model and chooses a direction at each step. The default `push` needs less memory.
+- Use `-profile` to [time loading, fitting, scoring and evaluation](DATA.md#outputs). Use `-reference` to compare the default fit with the scalar implementation.
 - Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
+
+With the hull solver fixed, the [Phase V Yahoo study](benchmark/README.md#input-caching-and-traversal) reduced median wall time from **0.867 s to 0.639 s** with one worker and **0.261 s to 0.202 s** with ten on an Apple M4. The comparison adds model and history caching plus automatic traversal to a warm candidate cache. All 7,307 target ranks agreed. The solver study above used a separate set of runs.
+
+```sh
+./perdif_learn -strategy=dictionary -max_walk=3 -solver=hull \
+  -cache_dir=data/out/yahoo-cache -cache_inputs -traversal=auto -profile \
+  -output_dir=data/out/hull-auto
+```
 
 ## Inspect convergence
 

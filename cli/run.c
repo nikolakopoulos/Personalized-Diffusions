@@ -23,6 +23,13 @@ _Noreturn void fail(const char *format, ...) {
     exit(EXIT_FAILURE);
 }
 
+double seconds(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        fail("Cannot read monotonic clock");
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
 size_t product(size_t rows, size_t columns) {
     if (columns && rows > SIZE_MAX / columns)
         fail("Array dimensions exceed addressable memory");
@@ -60,6 +67,10 @@ static void add_metrics(perdif_metrics *sum, perdif_metrics m) {
     sum->ndcg += m.ndcg;
 }
 
+typedef struct {
+    double fit, score, evaluate;
+} timings_t;
+
 // Accumulate validation metrics in fixed blocks of users. Their boundaries
 // and summation order do not change when the number of workers changes.
 typedef struct {
@@ -68,6 +79,7 @@ typedef struct {
     result_t *results;
     size_t blocks, workers;
     atomic_size_t *next;
+    timings_t times;
 } worker_t;
 
 // Query order and block boundaries are identical for both kernel choices.
@@ -80,18 +92,24 @@ static void queries(perdif_query *q, const split_t *split, size_t from, size_t c
     }
 }
 
-static void validate(const worker_t *w, size_t m, size_t from, size_t count, size_t block,
+static void validate(worker_t *w, size_t m, size_t from, size_t count, size_t block,
                      perdif_workspace *workspace, double *walks) {
     size_t k = w->options->k;
     const item_model_t *model = &w->data->models[m];
     const split_t *train = &w->data->train;
     perdif_query q[CHUNK];
+    double start = w->options->profile ? seconds() : 0;
     queries(q, train, from, count);
     if (workspace)
         check(perdif_walks_batch(model->model, workspace, q, count, walks), model, from);
     else
         check(perdif_walks(model->model, q->history, q->candidates, k, walks), model, from);
 
+    if (w->options->profile) {
+        double end = seconds();
+        w->times.score += end - start;
+        start = end;
+    }
     result_t *result = &w->results[m];
     for (size_t j = 0; j < count; ++j) {
         for (size_t step = 1; step <= k; ++step) {
@@ -104,9 +122,11 @@ static void validate(const worker_t *w, size_t m, size_t from, size_t count, siz
                        train->count * sizeof(double));
         }
     }
+    if (w->options->profile)
+        w->times.evaluate += seconds() - start;
 }
 
-static void learn(const worker_t *w, size_t m, size_t from, size_t count,
+static void learn(worker_t *w, size_t m, size_t from, size_t count,
                   perdif_workspace *workspace, double *scores, double *catalog) {
     const options_t *o = w->options;
     const item_model_t *model = &w->data->models[m];
@@ -115,6 +135,7 @@ static void learn(const worker_t *w, size_t m, size_t from, size_t count,
     double *theta = result->theta + from * (o->k + 1);
     double *mu = result->mu + from * o->k;
     perdif_query q[CHUNK];
+    double start = w->options->profile ? seconds() : 0;
     queries(q, train, from, count);
 
     // Fit on R, then start a fresh walk on R_full, including validation.
@@ -124,24 +145,41 @@ static void learn(const worker_t *w, size_t m, size_t from, size_t count,
         check(perdif_fit_batch_with_solver(model->model, workspace, q, count, o->strategy,
                                            o->loss, theta, mu, o->solver, o->projection, diag, info),
               model, from);
-        queries(q, test, from, count);
-        check(perdif_score_batch(model->model, workspace, q, count, theta, scores), model, from);
     } else {
         check(perdif_fit(model->model, q->history, q->candidates, o->k, o->strategy,
                          o->loss, theta, mu), model, from);
+    }
+    if (o->profile) {
+        double end = seconds();
+        w->times.fit += end - start;
+        start = end;
+    }
+    if (workspace) {
+        queries(q, test, from, count);
+        check(perdif_score_batch(model->model, workspace, q, count, theta, scores), model, from);
+    } else {
         check(perdif_score(model->model, history(test, from), o->k, theta, catalog), model, from);
         for (size_t i = 0; i < test->count; ++i)
             scores[i] = catalog[test->candidates[from][i]];
+    }
+    if (o->profile) {
+        double end = seconds();
+        w->times.score += end - start;
+        start = end;
     }
     for (size_t j = 0; j < count; ++j)
         check(perdif_evaluate(scores + j * test->count, test->count, TOP_N,
                               &result->metrics[from + j]), model, from + j);
     if (result->scores)
         memcpy(result->scores + from * test->count, scores, count * test->count * sizeof(double));
+    if (o->profile)
+        w->times.evaluate += seconds() - start;
 }
 
 static void *run_worker(void *arg) {
-    const worker_t *w = arg;
+    // Keep counters local through the hot loop. Publish once before join.
+    worker_t local = *(worker_t *)arg;
+    worker_t *w = &local;
     const dataset_t *data = w->data;
     const options_t *o = w->options;
     size_t chunk = o->reference ? 1 : CHUNK;
@@ -178,16 +216,20 @@ static void *run_worker(void *arg) {
     perdif_workspace_free(workspace);
     free(catalog);
     free(scores);
+    ((worker_t *)arg)->times = w->times;
     return NULL;
 }
 
-static void execute(worker_t plan) {
+static timings_t execute(worker_t plan) {
     atomic_size_t next;
     atomic_init(&next, 0);
     plan.next = &next;
+    timings_t total = {0};
+    worker_t *workers = allocate(plan.workers, sizeof(*workers));
     pthread_t *threads = allocate(plan.workers, sizeof(*threads));
     for (size_t i = 0; i < plan.workers; ++i) {
-        int err = pthread_create(&threads[i], NULL, run_worker, &plan);
+        workers[i] = plan;
+        int err = pthread_create(&threads[i], NULL, run_worker, &workers[i]);
         if (err)
             fail("pthread_create: %s", strerror(err));
     }
@@ -195,8 +237,13 @@ static void execute(worker_t plan) {
         int err = pthread_join(threads[i], NULL);
         if (err)
             fail("pthread_join: %s", strerror(err));
+        total.fit += workers[i].times.fit;
+        total.score += workers[i].times.score;
+        total.evaluate += workers[i].times.evaluate;
     }
+    free(workers);
     free(threads);
+    return total;
 }
 
 static void reduce_validation(worker_t plan) {
@@ -215,12 +262,9 @@ static void reduce_validation(worker_t plan) {
 
 int run_command(int argc, char **argv, bool selection) {
     options_t args = parse_options(argc, argv, selection);
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    double start = seconds();
     dataset_t data = load_dataset(&args);
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    printf("Input time: %.6f sec\n",
-           end.tv_sec - start.tv_sec + (end.tv_nsec - start.tv_nsec) * 1e-9);
+    printf("Input time: %.6f sec\n", seconds() - start);
     size_t chunks = 1 + (data.n_users - 1) / CHUNK;
     size_t blocks = chunks < 1024 ? chunks : 1024;
     size_t limit = args.total_threads ? product(blocks, data.n_models) : blocks;
@@ -248,15 +292,19 @@ int run_command(int argc, char **argv, bool selection) {
         }
     }
 
-    worker_t plan = {&args, &data, out, blocks, workers, NULL};
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    execute(plan);
+    worker_t plan = {.options = &args, .data = &data, .results = out,
+                     .blocks = blocks, .workers = workers};
+    start = seconds();
+    timings_t times = execute(plan);
     if (selection)
         reduce_validation(plan);
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    double elapsed = end.tv_sec - start.tv_sec + (end.tv_nsec - start.tv_nsec) * 1e-9;
+    double elapsed = seconds() - start;
     printf("%s with %zu worker(s) in %.6f sec\n",
            selection ? "Validated models" : "Fitted and evaluated", workers, elapsed);
+    if (args.profile)
+        printf("Profile model=%.9f history=%.9f candidates=%.9f fit=%.9f score=%.9f evaluate=%.9f\n",
+               data.model_seconds, data.history_seconds, data.candidate_seconds, times.fit,
+               times.score, times.evaluate);
     write_results(&args, &data, out, workers);
     for (size_t i = 0; i < data.n_models; ++i) {
         free(out[i].theta);

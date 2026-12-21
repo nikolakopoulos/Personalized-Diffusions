@@ -11,7 +11,7 @@
 \usepackage{microtype}
 \usepackage{booktabs,tabularx,fancyhdr,titlesec}
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta}
+\usetikzlibrary{arrows.meta,plotmarks}
 \usepackage{fancyvrb}
 \usepackage{hyperref}
 
@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, simplex projection and the production convex-hull solver},
+ pdfsubject={Batched walks, fitting, input caching and adaptive graph traversal},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -75,6 +75,8 @@ a bound on further loss reduction. With one worker, Dictionary
 compute time fell from 6.46 to 4.05 seconds relative to the batched baseline.
 The optional hull solver in version 1.3 cut one-worker wall time from 4.24 to
 1.66 seconds on the three-step one-hot task. Fifteen of 7,307 ranks changed.
+In a separate study with the hull solver fixed, caching matrices and choosing
+the traversal direction per step cut one-worker wall time by 26\% with no rank changes.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -101,18 +103,16 @@ The optional hull solver in version 1.3 cut one-worker wall time from 4.24 to
 of five launches on an Apple M4 with ten workers. Shorter is faster. The warm-cache
 measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 
-\subsection{Implementation and solver experiments}
-\textbf{I. Reuse invariant data.} Cache candidate lists between runs and prepare
-buffers and normalized diffusion profiles once per worker.
+\subsection{Guide to the experiments}
+\textbf{I. Reuse invariant data.} Cache candidates and prepare fitting buffers per worker.
 
-\textbf{II. Share computation.} Traverse edges in batches, score only requested
-candidates and form the dictionary quadratic from walk inner products.
+\textbf{II. Share computation.} Batch walks and form the quadratic from walk inner products.
 
-\textbf{III. Reuse active profiles.} Verify the previous support before searching
-again, vectorize independent operations and measure the final optimality gap.
+\textbf{III. Reuse active profiles.} Verify support, vectorize updates and bound the loss gap.
 
-\textbf{IV. Compare solvers.} Pages 10--12 examine early stopping and two methods
-that start at the best individual profile. Pages 13--14 cover the production option.
+\textbf{IV. Compare solvers.} Pages 10--14 cover the experiments and production hull option.
+
+\textbf{V. Profile the learner.} Pages 15--17 cover input caching, traversal and worker scaling.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -156,7 +156,7 @@ After a miss, the writer publishes a fully validated file by atomic rename.}
 A hit still scans the source bytes. Checking file content catches edits that
 preserve size or timestamps. A missing source fails the run. An invalid cache
 triggers a rebuild. The native byte order and noncryptographic checksums suit
-a trusted local directory. Histories and item models are read on every run.
+a trusted local directory. Page~15 extends caching to histories and item models.
 
 \subsection{Phase I  /  One workspace per worker}
 An immutable model can serve many threads. Each worker owns its two walk
@@ -914,4 +914,213 @@ in Python and \code{-bpr\_fit} in C. Each timed run must reproduce its solver's
 printed weights and metrics from an untimed diagnostic pass.
 
 \where[Data]{See \code{benchmark/README.md} and \code{benchmark/results/hull-*} for all commands and raw trials.}
+\newpage
+\section{Where does the learner spend time?}
+Phase V keeps the learner and the split fixed. We use the production hull
+solver on Yahoo Dictionary with one-hot loss and $K=3$. We change how the
+command reads its inputs and how batches traverse the graph. Both commands support the new input and traversal options.
+
+\subsection{V-A  /  Separate input time from worker time}
+With \code{-profile}, the command times three sequential input stages and
+three stages inside each worker. Fitting includes training walks and
+optimization. Scoring starts a fresh walk on the extended history.
+Evaluation includes the cost of copying any scores requested for output.
+The command sums worker times after joining the threads. These times overlap
+when more than one worker runs, so use elapsed wall time to measure scaling.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
+\toprule
+& & \multicolumn{3}{c}{\textbf{Input (ms)}} &
+\multicolumn{3}{c}{\textbf{One worker (ms)}}\\
+\cmidrule(lr){3-5}\cmidrule(l){6-8}
+\textbf{Cache} & \textbf{Walk} & \textbf{Model} & \textbf{History} &
+\textbf{Candidates} & \textbf{Fit} & \textbf{Score} & \textbf{Evaluate}\\
+\midrule
+Candidates & Push & 4.48 & 19.83 & 72.11 & 395.91 & 338.75 & 7.05\\
+All inputs & Push & 1.30 & 3.18 & 71.39 & 396.97 & 340.80 & 7.41\\
+All inputs & Pull & 1.51 & 3.54 & 71.79 & 344.81 & 289.50 & 6.91\\
+All inputs & Auto & 1.57 & 3.38 & 79.95 & 301.23 & 241.11 & 7.07\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 11.}{One diagnostic pass per configuration with saved predictions.
+Model time includes construction. Candidate time includes checks against the
+current histories. The timed trials on page~17 omit profiling and score files.}
+
+\subsection{V-B  /  Cache parsed matrices}
+The original \code{-cache\_dir} stores the candidate lists. Adding
+\code{-cache\_inputs} also stores the two user histories and each item model
+in compressed sparse row order. A model retains raw double weights, including
+repeated edges. Histories retain only offsets and item IDs. The loader
+normalizes each model after reading it and checks every split for duplicate
+interactions, invalid IDs and leakage. A change of solver or traversal can
+reuse all the entries.
+
+Each file carries a format tag, dimensions, a checksum of the source bytes
+and a checksum covering the header and payload. The reader checks the
+declared size before allocating and verifies the row offsets before use.
+A miss triggers parsing and atomic replacement. The text remains necessary
+on every run. Use a trusted writable directory for these native-format files.
+
+\subsection{How much input work remains?}
+The learner cache grows from 55.75 to 63.65\,MiB. In the two push profiles,
+model and history time together fell from 24.31 to 4.48\,ms. Checking and
+loading candidates still took about 71\,ms. The first launch with an empty
+application cache took 1.497\,s with one worker, including 0.631\,s for input
+and cache construction.
+
+\where{\code{cli/input.c}, \code{cli/cache.c}, \code{cli/run.c} and \code{tests/integration/test\_cache.py}.}
+\newpage
+\section{When should a walk change direction?}
+\subsection{V-C  /  Two orders for the same update}
+Write $P=A+\operatorname{diag}(s)$ with $A$ the normalized edge weights
+and $s$ the correction on page~3. For destination $j$ the next eight values are
+\[
+   H_{k+1}[j,:]=\sum_{i\to j} A_{ij}\,H_k[i,:]+s_j H_k[j,:].
+\]
+\textbf{Push} scans sources in row order. It skips every source whose eight
+values are zero. Each visited edge updates a destination in memory.
+\textbf{Pull} scans destinations, gathers all incoming contributions into
+eight local sums, applies the diagonal last and writes each row once.
+
+\blockstart
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily]
+\foreach \x/\label in {0/{Push from active sources},7.8/{Pull into one destination}} {
+  \node[anchor=west,font=\small\sffamily\bfseries] at (\x,2.30) {\label};
+  \foreach \y/\i in {1.6/1,.8/2,0/3}{
+    \draw[Rule,fill=Pale] (\x+.15,\y-.245) rectangle ++(1.15,.49);
+    \node[Teal] at (\x+.725,\y) {$i_{\i}$};
+    \draw[Rule] (\x+4.7,\y-.245) rectangle ++(1.15,.49);
+    \node[Ink] at (\x+5.275,\y) {$j_{\i}$};
+  }
+}
+\foreach \x in {0,7.8}{
+  \draw[Rule,fill=white] (\x+.15,.555) rectangle ++(1.15,.49);
+  \node[Slate] at (\x+.725,.8) {$0$};
+}
+\foreach \a/\b in {1.6/1.6,1.6/.8,0/.8,0/0}{
+  \draw[Teal,line width=.7pt,-{Stealth[length=1.8mm]}] (1.3,\a) -- (4.7,\b);
+}
+\draw[Rule,dashed] (1.3,.8) -- (4.7,.8);
+\node[draw=Teal,fill=Pale,minimum height=.65cm,minimum width=1.15cm] (sum) at (10.8,.8) {$\sum$};
+\foreach \a in {1.6,.8,0}{
+  \draw[Teal,line width=.7pt,-{Stealth[length=1.8mm]}] (9.1,\a) -- (sum);
+}
+\draw[Teal,line width=.7pt,-{Stealth[length=1.8mm]}] (sum.east) -- (12.5,.8);
+\draw[Rule] (6.84,-.28) -- (6.84,2.45);
+\end{tikzpicture}
+\blockend
+\note{Figure 6.}{Push skips the dashed edge from an inactive row. Pull visits
+all three sources of $j_2$, including the zero row. The diagonal term is omitted.}
+
+\subsection{Decide once per batch step}
+For $E>0$ edges, \code{-traversal=auto} samples the sources of $\min(64,E)$ positions
+spread across the outgoing edge array. A high-degree source can occur more
+than once. At each step, if at least three quarters of these samples carry
+mass in any lane, the batch pulls. Otherwise it pushes. This is a cost
+heuristic. Both directions propagate through every intermediate node.
+
+Pull and auto build a stable transpose in $O(n+E)$ time. Filling incoming
+lists in source and edge order preserves the sequence of additions at each
+destination, including parallel edges. For $n$ nodes the extra arrays take
+$8(n+1)+16E$ bytes, about 1.78\,MiB for Yahoo. All workers share the index.
+Use \code{-traversal=pull} to force gathers in multi-query blocks. The original
+constructor, scalar queries and singleton tails still push.
+
+\subsection{Does the index repay its cost?}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrr@{}}
+\toprule
+& & & \multicolumn{2}{c}{\textbf{Build (ms)}} & \multicolumn{3}{c}{\textbf{Walk (ms)}}\\
+\cmidrule(lr){4-5}\cmidrule(l){6-8}
+\textbf{Nodes} & \textbf{Degree} & \textbf{$K$} & \textbf{Push} & \textbf{Auto} &
+\textbf{Push} & \textbf{Pull} & \textbf{Auto}\\
+\midrule
+4,096 & 16 & 5 & 0.29 & 0.45 & 5.06 & 5.82 & 4.28\\
+65,536 & 16 & 2 & 2.40 & 6.98 & 3.80 & 21.74 & 3.80\\
+65,536 & 16 & 6 & 2.28 & 6.58 & 52.37 & 65.40 & 44.08\\
+65,536 & 64 & 6 & 9.78 & 41.32 & 218.02 & 260.16 & 177.40\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 12.}{One build per synthetic model and median of five rotated
+walk trials. The first graph uses 128 queries, the others 64. Two steps on
+the larger graph save no appreciable walk time. Push avoids the extra build.}
+
+\where{\code{src/sparse/model.c}, \code{src/diffusion/batch.c} and \code{benchmark/benchmark.c}.}
+\newpage
+\section{How far does the learner scale?}
+We ran all four configurations on the Apple M4 described on page~5. Each
+worker count has four trials. Each trial launches four fresh processes with
+warm application caches, rotating the starting order. All 96 timed runs
+use one BLAS thread and write the usual parameter and metric files.
+Use comparisons within this series. The solver timings on page~14 come
+from a separate experiment.
+
+\subsection{End-to-end wall time}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
+\toprule
+& \textbf{Candidates only} & \multicolumn{3}{c}{\textbf{All inputs cached}} & \\
+\cmidrule(lr){2-2}\cmidrule(lr){3-5}
+\textbf{Workers} & \textbf{Push (s)} & \textbf{Push (s)} & \textbf{Pull (s)} &
+\textbf{Auto (s)} & \textbf{Combined gain}\\
+\midrule
+1  & 0.867 & 0.851 & 0.737 & 0.639 & $1.36\times$\\
+2  & 0.498 & 0.483 & 0.423 & 0.372 & $1.34\times$\\
+4  & 0.332 & 0.310 & 0.290 & 0.260 & $1.28\times$\\
+6  & 0.292 & 0.275 & 0.248 & 0.224 & $1.31\times$\\
+8  & 0.275 & 0.257 & 0.231 & 0.204 & $1.35\times$\\
+10 & 0.261 & 0.238 & 0.213 & 0.202 & $1.29\times$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 13.}{Combined gain divides the candidate-only push median
+by the automatic median using unrounded times. At ten workers, caching the
+matrices reduces input time from 102 to 79\,ms with push. Switching from
+push to auto with all inputs cached reduces compute time from 140 to 101\,ms.}
+
+\subsection{Why wall time levels off}
+\blockstart
+\begin{tikzpicture}[x=1.18cm,y=.0048cm,font=\small\sffamily]
+\foreach \y in {0,200,400,600}{
+ \draw[Rule!70,line width=.4pt] (1,\y) -- (10.1,\y);
+ \node[anchor=east,text=Slate] at (.88,\y) {\y};
+}
+\foreach \x in {1,2,4,6,8,10}
+ \node[below,text=Slate] at (\x,-8) {\x};
+\node[anchor=east,text=Slate] at (.88,712) {ms};
+\node[anchor=west,text=Slate] at (10.46,-43) {workers};
+\draw[Ink,line width=1pt] plot[mark=*,mark size=1.6pt] coordinates
+ {(1,639)(2,372)(4,260)(6,224)(8,204)(10,202)};
+\draw[Teal,line width=1pt] plot[mark=square*,mark size=1.5pt] coordinates
+ {(1,543)(2,275)(4,154)(6,128)(8,109)(10,101)};
+\draw[Rust,dashed,line width=.9pt] plot[mark=triangle*,mark size=1.9pt] coordinates
+ {(1,79)(2,81)(4,90)(6,81)(8,80)(10,82)};
+\node[anchor=west,text=Ink] at (10.34,216) {Wall};
+\node[anchor=west,text=Teal] at (10.34,128) {Compute};
+\node[anchor=west,text=Rust] at (10.34,49) {Input};
+\end{tikzpicture}
+\blockend
+\note{Figure 7.}{Auto with all inputs cached. Going from one to ten workers
+speeds up computation by $5.37\times$ and the full command by $3.16\times$.
+Input remains sequential. Wall time also includes launch, cleanup and output.}
+
+\subsection{Verify scores before rounding}
+For each combination of projected or hull fitting, one-hot or pairwise
+loss, and auto or pull traversal, we compared against the same solver
+with text input and push. All eight comparisons gave zero maximum absolute
+difference in $\theta$, continuation probabilities and 7,307,000 test scores
+each. All 7,307 target ranks matched in each comparison.
+
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+make -j2 all perdif_compare
+python3 benchmark/systems.py --threads 1 2 4 6 8 10 --reps 4 --json run.json
+./perdif_compare traversal -strategy=dictionary -solver=hull -max_walk=3
+\end{Verbatim}
+\where[Reproduction]{See \code{benchmark/README.md} for the commands and \code{benchmark/results/} for the raw data.}
 \end{document}

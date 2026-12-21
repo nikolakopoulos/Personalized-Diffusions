@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "cli.h"
 
@@ -21,13 +20,6 @@ typedef struct {
     perdif_projection projection;
     double fit_s, score_s, walk_s;
 } run_t;
-
-static double timer(void) {
-    struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t))
-        fail("Cannot read monotonic clock");
-    return t.tv_sec + t.tv_nsec * 1e-9;
-}
 
 static void check(perdif_status status) {
     if (status != PERDIF_OK)
@@ -46,7 +38,7 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
                     const perdif_query *train, const perdif_query *test, size_t n,
                     perdif_workspace *workspace, double *catalog) {
     size_t k = o->k;
-    double start = timer();
+    double start = seconds();
     if (o->selection) {
         if (workspace)
             check(perdif_walks_batch(model, workspace, train, n, run->scores));
@@ -54,7 +46,7 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
             for (size_t u = 0; u < n; ++u)
                 check(perdif_walks(model, train[u].history, train[u].candidates, k,
                                    run->scores + u * (k + 1) * train[u].candidates.count));
-        run->walk_s += timer() - start;
+        run->walk_s += seconds() - start;
         return;
     }
 
@@ -70,9 +62,9 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
         for (size_t u = 0; u < n; ++u)
             check(perdif_fit(model, train[u].history, train[u].candidates, k, o->strategy,
                              o->loss, run->theta + u * (k + 1), run->mu + u * k));
-    run->fit_s += timer() - start;
+    run->fit_s += seconds() - start;
 
-    start = timer();
+    start = seconds();
     if (workspace)
         check(perdif_score_batch(model, workspace, test, n, run->theta, run->scores));
     else {
@@ -83,7 +75,7 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
                 run->scores[u * candidates.count + i] = catalog[candidates.ids[i]];
         }
     }
-    run->score_s += timer() - start;
+    run->score_s += seconds() - start;
 }
 
 static void compare(const double *a, const double *b, size_t n, double *maximum) {
@@ -150,25 +142,36 @@ static void compare_hull(run_t runs[2], size_t u, size_t width, hull_check *stat
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-help") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            puts("Usage: perdif_compare {learn|mselect|projection|hull} [options]\n"
+            puts("Usage: perdif_compare {learn|mselect|projection|hull|traversal} [options]\n"
                  "Compare scalar and batch results at full precision on one calling thread.\n"
                  "projection compares two batch fits with diagnostics, baseline vs auto or reuse.\n"
                  "hull compares projected and hull batch fits, allowing rank changes.\n"
+                 "traversal compares text push against the same solver with -traversal=auto\n"
+                 "or pull, optionally using -cache_dir=PATH -cache_inputs and -solver=hull.\n"
                  "Data: -dataset=NAME -input_dir=PATH -cache_dir=PATH -max_walk=K\n"
                  "Fit options: -strategy={single-best|free|dictionary|ppr|hk} -bpr_fit\n"
                  "Example: perdif_compare projection -strategy=dictionary -max_walk=3\n"
-                 "Except in hull mode, changed ranks or absolute errors above 1e-8 fail.");
+                 "Except in hull mode, changed ranks or absolute errors above 1e-8 fail.\n"
+                 "Traversal uses a tighter 1e-12 tolerance.");
             return EXIT_SUCCESS;
         }
     }
     bool projection = argc >= 2 && !strcmp(argv[1], "projection");
     bool hull = argc >= 2 && !strcmp(argv[1], "hull");
-    if (argc < 2 || (!projection && !hull && strcmp(argv[1], "learn") && strcmp(argv[1], "mselect")))
-        fail("Usage: perdif_compare {learn|mselect|projection|hull} [options]");
+    bool traversal = argc >= 2 && !strcmp(argv[1], "traversal");
+    if (argc < 2 || (!projection && !hull && !traversal && strcmp(argv[1], "learn") &&
+                     strcmp(argv[1], "mselect")))
+        fail("Usage: perdif_compare {learn|mselect|projection|hull|traversal} [options]");
     bool selection = !strcmp(argv[1], "mselect");
     options_t o = parse_options(argc - 1, argv + 1, selection);
-    if (o.solver_name)
-        fail("-solver only applies to perdif_learn");
+    if (o.solver_name && !traversal)
+        fail("-solver only applies to perdif_learn and perdif_compare traversal");
+    if (traversal && o.reference)
+        fail("Traversal checks need batched kernels");
+    if (traversal && !o.traversal_name) {
+        o.traversal = PERDIF_TRAVERSAL_AUTO;
+        o.traversal_name = "auto";
+    }
     if (hull && (o.reference || (o.strategy != PERDIF_DICTIONARY && o.strategy != PERDIF_PPR &&
                                  o.strategy != PERDIF_HK)))
         fail("Hull checks need a batched dictionary, ppr or hk fit");
@@ -178,10 +181,34 @@ int main(int argc, char **argv) {
         fail("Projection checks need a simplex fit, e.g. -strategy=dictionary");
     o.diagnostics = projection || hull;
     dataset_t data = load_dataset(&o);
+    // Reload the baseline through the text parser, including both histories.
+    // Feed each side its own queries so this also checks the binary caches.
+    dataset_t reference = {0};
+    if (traversal) {
+        options_t base = o;
+        base.cache_dir = NULL;
+        base.cache_inputs = false;
+        base.traversal = PERDIF_TRAVERSAL_PUSH;
+        reference = load_dataset(&base);
+        if (reference.n_users != data.n_users || reference.n_items != data.n_items ||
+            reference.n_models != data.n_models || reference.train.count != data.train.count ||
+            reference.test.count != data.test.count)
+            fail("Input dimensions differ from text");
+        for (size_t m = 0; m < data.n_models; ++m)
+            if (strcmp(reference.models[m].name, data.models[m].name))
+                fail("Item model names differ from text");
+    }
     size_t width = selection ? data.train.count : data.test.count;
     size_t rows = selection ? o.k + 1 : 1;
     run_t runs[2] = {{.projection = PERDIF_PROJECTION_BASELINE}, {.projection = o.projection}};
     hull_check stats = {0};
+    if (traversal) {
+        runs[0].projection = o.projection;
+        runs[0].solver = runs[1].solver = o.solver;
+        printf("reference=text-push traversal=%s solver=%s strategy=%s loss=%s\n",
+               o.traversal_name, o.solver_name ? o.solver_name : "projected",
+               o.strategy_name, o.loss == PERDIF_PAIRWISE ? "pairwise" : "rmse");
+    }
     if (hull) {
         runs[0].projection = o.projection;
         runs[1].solver = PERDIF_SOLVER_HULL;
@@ -193,9 +220,10 @@ int main(int argc, char **argv) {
             runs[i].mu = allocate(product(BLOCK, o.k), sizeof(double));
         }
     }
-    double *catalog = selection || o.diagnostics ? NULL : allocate(data.n_items, sizeof(double));
+    bool both_batched = traversal || o.diagnostics;
+    double *catalog = selection || both_batched ? NULL : allocate(data.n_items, sizeof(double));
     perdif_workspace *workspace[2] = {NULL, NULL};
-    if (o.diagnostics)
+    if (both_batched)
         check(perdif_workspace_create(&workspace[0], data.n_items, o.k));
     check(perdif_workspace_create(&workspace[1], data.n_items, o.k));
 
@@ -205,16 +233,17 @@ int main(int argc, char **argv) {
     for (size_t m = 0; m < data.n_models; ++m) {
         for (size_t from = 0; from < data.n_users; from += BLOCK) {
             size_t n = data.n_users - from < BLOCK ? data.n_users - from : BLOCK;
-            perdif_query train[BLOCK], test[BLOCK];
-            for (size_t u = 0; u < n; ++u) {
-                train[u] = query(&data.train, from + u);
-                if (!selection)
-                    test[u] = query(&data.test, from + u);
-            }
             // Alternate which path runs first on consecutive blocks.
             for (size_t pass = 0; pass < 2; ++pass) {
                 size_t i = (from / BLOCK + pass) % 2;
-                measure(&runs[i], data.models[m].model, &o, train, test, n,
+                const dataset_t *input = traversal && !i ? &reference : &data;
+                perdif_query train[BLOCK], test[BLOCK];
+                for (size_t u = 0; u < n; ++u) {
+                    train[u] = query(&input->train, from + u);
+                    if (!selection)
+                        test[u] = query(&input->test, from + u);
+                }
+                measure(&runs[i], input->models[m].model, &o, train, test, n,
                         workspace[i], catalog);
             }
             if (!selection) {
@@ -286,12 +315,16 @@ int main(int argc, char **argv) {
         free(runs[i].theta);
         free(runs[i].mu);
     }
+    if (traversal)
+        free_dataset(&reference);
     free_dataset(&data);
     free(o.input_dir);
     free(o.output_dir);
     free(o.legacy_test);
     if (hull)
         return EXIT_SUCCESS;
+    if (traversal)
+        return changed || theta > 1e-12 || mu > 1e-12 || scores > 1e-12 ? EXIT_FAILURE : EXIT_SUCCESS;
     if (projection && (stops || objective > 1e-10 || gap > 1e-10 || change > 1e-12 ||
                        feasibility > 1e-12 || theta > 1e-12 || mu > 1e-12 || scores > 1e-12))
         return EXIT_FAILURE;
