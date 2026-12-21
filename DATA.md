@@ -23,6 +23,12 @@ Every run still reads the original text to check its contents. A cache hit skips
 
 Use a trusted local directory. The native-endian format uses noncryptographic checksums (MurmurHash64A) to detect accidental changes. Concurrent commands can share the cache because each writer publishes a complete temporary file by atomic rename. Keep experiment outputs separate. You can delete the cache between runs.
 
+### Cache models and histories
+
+Add `-cache_inputs` alongside `-cache_dir=PATH` to cache the parsed sparse matrices too. The learner writes `R.csr.pdc`, `R_full.csr.pdc` and one file under `selected/` per model. Model selection reuses `R.csr.pdc` and stores models under `validation/`. Each model cache filename appends `.pdc` to the original name. This layout keeps equal model names from different stages separate.
+
+The matrices preserve row offsets and item IDs in source order. Model entries also retain the raw double weights. A hit skips parsing, then runs the usual normalization, item bounds, duplicate-history and split checks. Changing the traversal or solver can reuse every entry. The incoming graph index is built in memory only. The full Yahoo learner cache occupies about 63.6 MiB. Use a writable directory outside the input model directories and keep the original text available.
+
 ## Inputs
 
 | Path | Contents | Used by |
@@ -75,7 +81,9 @@ For a complete six-item example with expected predictions, see [the command-line
 
 Both programs create their output directory and its subdirectories as needed. Each completed run writes a two-column metadata file, `learn.tsv` or `mselect.tsv`. It records the input path, dimensions, candidate counts, maximum walk length, evaluation cutoff, worker count, score-saving option and model order. The learner also records the test path, strategy and loss. Paths and names escape backslashes, tabs and line breaks as `\\`, `\t`, `\r` and `\n`.
 
-The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`.
+The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`. Enabling `-cache_inputs` adds `cache_inputs=1`. An explicit `-traversal=push|pull|auto` adds `traversal` and requires batch mode. The default is push.
+
+Use `-profile` with either command for one extra line on standard output. Each value is in seconds. The command measures `model` (including indexing), `history` and `candidates` (including split validation) sequentially. It sums worker elapsed times for `fit` (training walks and optimization), `score` (test walks and score accumulation) and `evaluate` (ranking and any score copies). For model selection `fit` is zero and `score` covers validation walks. Workers overlap, so use the ordinary elapsed time line to measure speedup. Profiling leaves output files unchanged.
 
 In the following table, `<model>` is the entire input model filename. Parameter and score matrices contain one row per user in input order, without a header.
 

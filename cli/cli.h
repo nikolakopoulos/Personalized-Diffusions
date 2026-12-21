@@ -17,12 +17,15 @@ typedef struct {
     const char *strategy_name;
     const char *solver_name; // NULL when the default solver was implicit.
     const char *projection_name;
+    const char *traversal_name;
     perdif_strategy strategy;
     perdif_loss loss;
     perdif_solver solver;
     perdif_projection projection;
+    perdif_traversal traversal;
     size_t k, user_threads, total_threads;
     bool selection, save_scores, reference, diagnostics;
+    bool cache_inputs, profile;
 } options_t;
 
 typedef struct {
@@ -41,6 +44,7 @@ typedef struct {
     size_t n_models, n_items, n_users;
     split_t train, test;
     char *test_path;
+    double model_seconds, history_seconds, candidate_seconds;
 } dataset_t;
 
 typedef struct {
@@ -58,9 +62,22 @@ void write_results(const options_t *options, const dataset_t *data, const result
                    size_t workers);
 void ensure_directory(const char *path);
 
-// Candidate checksums cover the source bytes, including separators and line endings.
-#define CANDIDATE_HASH_INIT UINT64_C(0)
-uint64_t candidate_hash(uint64_t hash, const void *bytes, size_t length);
+double seconds(void);
+
+// Parsed text, before model normalization. Histories omit the weights.
+typedef struct {
+    size_t rows, nnz;
+    uint64_t *offsets, *columns;
+    double *weights;
+    uint64_t source_hash;
+    bool weighted, hit;
+} matrix_t;
+
+// Checksums cover the source bytes, including separators and line endings.
+#define CACHE_HASH_INIT UINT64_C(0)
+uint64_t cache_hash(uint64_t hash, const void *bytes, size_t length);
+bool read_matrix_cache(const char *path, const char *source, matrix_t *matrix);
+void write_matrix_cache(const char *path, const matrix_t *matrix);
 bool read_candidate_cache(const char *path, const char *source, split_t *split, size_t users,
                           size_t items);
 void write_candidate_cache(const char *path, uint64_t source_hash, const split_t *split,

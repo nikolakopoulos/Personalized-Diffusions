@@ -1,0 +1,56 @@
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.410249000 batch_fit_s=0.321836004 reference_score_s=0.340076002 batch_score_s=0.245260996
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=auto solver=hull strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.435733003 batch_fit_s=0.338353000 reference_score_s=0.337681002 batch_score_s=0.240868004
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=auto solver=projected strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+reference_fit_s=1.733233994 batch_fit_s=1.646318003 reference_score_s=0.338720005 batch_score_s=0.248470996
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=auto solver=projected strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.579479003 batch_fit_s=0.488877001 reference_score_s=0.342825999 batch_score_s=0.248158002
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=pull solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.405810997 batch_fit_s=0.360452001 reference_score_s=0.337296002 batch_score_s=0.291453001
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=pull solver=hull strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.440188004 batch_fit_s=0.388974000 reference_score_s=0.338812002 batch_score_s=0.293702000
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=pull solver=projected strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+reference_fit_s=1.731697999 batch_fit_s=1.689139000 reference_score_s=0.340589001 batch_score_s=0.298602001
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=text-push traversal=pull solver=projected strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.582459003 batch_fit_s=0.533199000 reference_score_s=0.341132000 batch_score_s=0.295878994
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0

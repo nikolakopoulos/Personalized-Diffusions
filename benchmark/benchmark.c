@@ -12,11 +12,14 @@
 #include <string.h>
 #include <time.h>
 
-enum { HISTORY = 4, MAX_CANDIDATES = 100 };
+enum { HISTORY = 4, MAX_CANDIDATES = 100, ROUNDS = 5 };
 
 typedef struct {
-    perdif_items history, candidates;
-} query;
+    const char *name;
+    perdif_traversal traversal;
+    perdif_model *model;
+    double build, times[ROUNDS], max_error;
+} trial;
 
 static void fail(const char *message) {
     fprintf(stderr, "%s\n", message);
@@ -46,7 +49,7 @@ static double now(void) {
 
 // Each row has one edge to its successor and one to a sampled destination
 // in each remaining disjoint band. The offsets are unique and nonzero.
-static perdif_model *make_graph(size_t n, size_t degree) {
+static void make_graph(size_t n, size_t degree, trial *trials, size_t methods) {
     uint64_t *columns = array(n, degree, sizeof(*columns));
     uint64_t *offsets = array(n + 1, 1, sizeof(*offsets));
     double *weights = array(n, degree, sizeof(*weights));
@@ -62,19 +65,69 @@ static perdif_model *make_graph(size_t n, size_t degree) {
         }
     }
     offsets[n] = n * degree;
-    perdif_model *model = NULL;
-    double start = now();
-    check(perdif_model_create(&model, n, n * degree, offsets, columns, weights));
-    double elapsed = now() - start;
-    printf("items=%zu degree=%zu edges=%zu density=%.8g build_s=%.9g\n",
-           n, degree, n * degree, (double)degree / n, elapsed);
+    for (size_t i = 0; i < methods; ++i) {
+        trial *t = &trials[i];
+        double start = now();
+        if (methods == 1)
+            check(perdif_model_create(&t->model, n, n * degree, offsets, columns, weights));
+        else
+            check(perdif_model_create_ex(&t->model, n, n * degree, offsets, columns, weights,
+                                         t->traversal));
+        t->build = now() - start;
+    }
     free(weights);
     free(columns);
     free(offsets);
-    return model;
 }
 
-static void verify(const perdif_model *model, query q, size_t k,
+static int compare_times(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static void benchmark_traversal(trial *trials, size_t methods, const perdif_query *queries,
+                                size_t users, size_t k) {
+    size_t count = queries[0].candidates.count;
+    if (k + 1 > SIZE_MAX / count)
+        fail("Array too large");
+    size_t stride = (k + 1) * count;
+    double *reference = array(users, stride, sizeof(*reference));
+    double *walks = array(users, stride, sizeof(*walks));
+    perdif_workspace *w;
+    check(perdif_workspace_create(&w, perdif_model_size(trials[0].model), k));
+
+    // Warm every method once, preserving the push results for every check.
+    // Rotate the first method in successive rounds. Check outside the timer.
+    for (size_t round = 0; round <= ROUNDS; ++round) {
+        for (size_t i = 0; i < methods; ++i) {
+            trial *t = &trials[(round + i) % methods];
+            double start = now();
+            check(perdif_walks_batch(t->model, w, queries, users, walks));
+            double elapsed = now() - start;
+            if (round)
+                t->times[round - 1] = elapsed;
+            else if (!i)
+                memcpy(reference, walks, users * stride * sizeof(*walks));
+            for (size_t j = 0; j < users * stride; ++j) {
+                double error = fabs(walks[j] - reference[j]);
+                if (!isfinite(error) || error > 1e-12)
+                    fail("Traversal disagrees with push");
+                t->max_error = fmax(t->max_error, error);
+            }
+        }
+    }
+    for (size_t i = 0; i < methods; ++i) {
+        trial *t = &trials[i];
+        qsort(t->times, ROUNDS, sizeof(*t->times), compare_times);
+        printf("traversal=%s build_s=%.9g median_walk_s=%.9g max_abs_error=%.3g\n",
+               t->name, t->build, t->times[ROUNDS / 2], t->max_error);
+    }
+    perdif_workspace_free(w);
+    free(walks);
+    free(reference);
+}
+
+static void verify(const perdif_model *model, perdif_query q, size_t k,
                    const double *theta, const double *scores) {
     double total = 0;
     for (size_t i = 0; i < perdif_model_size(model); ++i) {
@@ -104,10 +157,15 @@ static void verify(const perdif_model *model, query q, size_t k,
 }
 
 int main(int argc, char **argv) {
-    const char *usage = "Usage: perdif_benchmark [items [degree [users [K]]]]";
+    const char *usage = "Usage: perdif_benchmark [--traversal] [items [degree [users [K]]]]";
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts(usage);
         return 0;
+    }
+    int traversal = argc > 1 && !strcmp(argv[1], "--traversal");
+    if (traversal) {
+        ++argv;
+        --argc;
     }
     if (argc > 5)
         fail(usage);
@@ -124,21 +182,41 @@ int main(int argc, char **argv) {
     if (n < HISTORY + 2 || degree >= n)
         fail("Use at least six items and degree < items");
 
-    perdif_model *model = make_graph(n, degree);
+    trial trials[] = {
+        {.name = "push", .traversal = PERDIF_TRAVERSAL_PUSH},
+        {.name = "pull", .traversal = PERDIF_TRAVERSAL_PULL},
+        {.name = "auto", .traversal = PERDIF_TRAVERSAL_AUTO},
+    };
+    size_t methods = traversal ? sizeof(trials) / sizeof(trials[0]) : 1;
+    make_graph(n, degree, trials, methods);
     size_t count = n - HISTORY < MAX_CANDIDATES ? n - HISTORY : MAX_CANDIDATES;
-    printf("users=%zu K=%zu history=%d candidates=%zu strategy=free loss=rmse\n",
-           users, k, HISTORY, count);
+    printf("items=%zu degree=%zu edges=%zu density=%.8g", n, degree, n * degree, (double)degree / n);
+    if (!traversal)
+        printf(" build_s=%.9g", trials[0].build);
+    printf("\nusers=%zu K=%zu history=%d candidates=%zu", users, k, HISTORY, count);
 
     // A cyclic list supplies four observed items followed by unseen candidates.
     uint64_t *ids = array(n + HISTORY + count, 1, sizeof(*ids));
     for (size_t i = 0; i < n + HISTORY + count; ++i)
         ids[i] = i % n;
-    query *queries = array(users, 1, sizeof(*queries));
+    perdif_query *queries = array(users, 1, sizeof(*queries));
     for (size_t u = 0; u < users; ++u) {
         size_t start = (UINT64_C(2654435761) * u) % n;
         queries[u].history = (perdif_items){ids + start, HISTORY};
         queries[u].candidates = (perdif_items){ids + start + HISTORY, count};
     }
+    if (traversal) {
+        printf(" rounds=%d\n", ROUNDS);
+        benchmark_traversal(trials, methods, queries, users, k);
+        for (size_t i = 0; i < methods; ++i)
+            perdif_model_free(trials[i].model);
+        free(queries);
+        free(ids);
+        return 0;
+    }
+
+    puts(" strategy=free loss=rmse");
+    perdif_model *model = trials[0].model;
     double *theta = array(users, k + 1, sizeof(*theta));
     double *scores = array(n, 1, sizeof(*scores));
 

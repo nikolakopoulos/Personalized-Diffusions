@@ -26,6 +26,9 @@ static void usage(bool selection) {
            "  -input_dir=PATH   Read dataset files directly from PATH\n"
            "  -output_dir=PATH  Write this run's results under PATH\n"
            "  -cache_dir=PATH   Reuse validated binary candidate lists under PATH\n"
+           "  -cache_inputs     Also cache model and history CSR (requires -cache_dir)\n"
+           "  -traversal=MODE   push (default), pull or auto (batch only)\n"
+           "  -profile          Report input wall times and summed worker times\n"
            "  -reference        Use the scalar reference implementation\n"
            "  -max_walk=K       Maximum number of steps (default 5)\n"
            "  -usr_threads=N    Number of workers across users (default CPU count)\n"
@@ -74,6 +77,9 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"input_dir", required_argument, NULL, 'I'},
                                             {"output_dir", required_argument, NULL, 'O'},
                                             {"cache_dir", required_argument, NULL, 'C'},
+                                            {"cache_inputs", no_argument, NULL, 'c'},
+                                            {"traversal", required_argument, NULL, 'T'},
+                                            {"profile", no_argument, NULL, 'P'},
                                             {"reference", no_argument, NULL, 'r'},
                                             {"strategy", required_argument, NULL, 's'},
                                             {"bpr_fit", no_argument, NULL, 'b'},
@@ -165,6 +171,23 @@ options_t parse_options(int argc, char **argv, bool selection) {
                 fail("Expected a nonempty cache directory path");
             args.cache_dir = optarg;
             break;
+        case 'c':
+            args.cache_inputs = true;
+            break;
+        case 'T':
+            if (!strcmp(optarg, "push"))
+                args.traversal = PERDIF_TRAVERSAL_PUSH;
+            else if (!strcmp(optarg, "pull"))
+                args.traversal = PERDIF_TRAVERSAL_PULL;
+            else if (!strcmp(optarg, "auto"))
+                args.traversal = PERDIF_TRAVERSAL_AUTO;
+            else
+                fail("Unknown traversal mode: %s", optarg);
+            args.traversal_name = optarg;
+            break;
+        case 'P':
+            args.profile = true;
+            break;
         case 'r':
             args.reference = true;
             break;
@@ -185,6 +208,10 @@ options_t parse_options(int argc, char **argv, bool selection) {
         fail("Unexpected argument: %s", argv[optind]);
     if (selection && args.save_scores && args.k < VALIDATION_STEP)
         fail("-save_vals requires -max_walk >= %d", VALIDATION_STEP);
+    if (args.cache_inputs && !args.cache_dir)
+        fail("-cache_inputs requires -cache_dir");
+    if (args.reference && args.traversal_name)
+        fail("-traversal is incompatible with -reference");
     if (args.reference && (args.solver_name || args.projection_name || args.diagnostics))
         fail("-solver, -projection and -diagnostics are incompatible with -reference");
     if (args.solver == PERDIF_SOLVER_HULL && args.strategy != PERDIF_DICTIONARY &&

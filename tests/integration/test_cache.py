@@ -1,8 +1,9 @@
-"""Candidate cache regressions for both commands. Runs without Yahoo data."""
+"""Input cache regressions for both commands. Runs without Yahoo data."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -10,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN = Path(os.environ.get("PERDIF_BIN_DIR", ROOT)).resolve()
 
 
-class CandidateCache(unittest.TestCase):
+class CacheFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -44,6 +45,8 @@ class CandidateCache(unittest.TestCase):
         return {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
                 if p.is_file() and p.suffix != ".tsv"}
 
+
+class CandidateCache(CacheFixture):
     def test_text_cold_and_warm(self):
         self.command("text", cached=False)
         self.assertFalse(self.cache.exists())
@@ -122,6 +125,122 @@ class CandidateCache(unittest.TestCase):
         self.cache.write_text("untouched")
         self.command("blocked", success=False)
         self.assertEqual(self.cache.read_text(), "untouched")
+
+
+class MatrixCache(CacheFixture):
+    def setUp(self):
+        super().setUp()
+        self.model = self.data / "selected_item_models/ring.model"
+        self.graph = self.cache / "selected/ring.model.pdc"
+        self.history = self.cache / "R.csr.pdc"
+
+    def cached(self, name, program="learn", success=True):
+        return self.command(name, program, success=success, extra=("-cache_inputs",))
+
+    def test_cold_and_warm_both_commands(self):
+        self.command("missing-dir", cached=False, success=False, extra=("-cache_inputs",))
+        self.command("text", cached=False)
+        self.command("select-text", "mselect", cached=False)
+        cold = self.cached("cold")
+        self.assertEqual(cold.count("Model cache wrote:"), 1)
+        self.assertEqual(cold.count("History cache wrote:"), 2)
+        # Same model filename in the two directories. Only R and CV are shared.
+        selection = self.cached("select", "mselect")
+        self.assertEqual(selection.count("Model cache wrote:"), 1)
+        self.assertEqual(selection.count("History cache hit:"), 1)
+        self.assertIn("Model cache hit:", self.cached("select-warm", "mselect"))
+        warm = self.cached("warm")
+        self.assertEqual(warm.count("Model cache hit:"), 1)
+        self.assertEqual(warm.count("History cache hit:"), 2)
+        for metadata in ("warm/learn.tsv", "select-warm/mselect.tsv"):
+            self.assertIn("cache_inputs\t1\n", (self.root / metadata).read_text())
+        self.assertNotIn("cache_inputs", (self.root / "text/learn.tsv").read_text())
+        for name in ("cold", "warm"):
+            self.assertEqual(self.results(name), self.results("text"))
+        for name in ("select", "select-warm"):
+            self.assertEqual(self.results(name), self.results("select-text"))
+
+    def test_same_size_and_timestamp_changes(self):
+        self.cached("before")
+        for source, data, kind in (
+            (self.model, "3 1\n3 0.75 4 0.25\n4 1\n5 1\n6 1\n1 1", "Model"),
+            (self.data / "R.csr", "3 1\n4 1\n", "History"),
+            (self.data / "R_full.csr", "6 1 2 1\n4 1 5 1\n", "History"),
+        ):
+            with self.subTest(source=source):
+                stat = source.stat()
+                source.write_text(data)
+                self.assertEqual(source.stat().st_size, stat.st_size)
+                os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                log = self.cached("changed")
+                self.assertIn(f"{kind} cache wrote: {source}", log)
+                self.assertEqual(log.count("cache hit:"), 4)
+                self.command("expected", cached=False)
+                self.assertEqual(self.results("changed"), self.results("expected"))
+
+    def test_invalid_sources_never_replace_valid_entries(self):
+        self.cached("before")
+        history = self.data / "R.csr"
+        for path, entry, bad, error in (
+            (self.model, self.graph, "9 1\n" + "\n" * 5, str(self.model)),
+            (history, self.history, "1 nan\n4 1\n", "nonnegative weight"),
+            (history, self.history, "1 1 1 1\n4 1\n", "duplicate item"),
+            (history, self.history, "2 1\n4 1\n", "invalid candidate"),
+        ):
+            with self.subTest(source=path, bad=bad):
+                original, saved = path.read_bytes(), entry.read_bytes()
+                path.write_text(bad)
+                self.assertIn(error, self.cached("bad", success=False))
+                self.assertEqual(entry.read_bytes(), saved)
+                path.write_bytes(original)
+        history.unlink()
+        self.assertIn(str(history), self.cached("missing", success=False))
+
+    def test_repair_damaged_matrix_files(self):
+        self.cached("before")
+        for path, kind in ((self.history, "History"), (self.graph, "Model")):
+            pristine = path.read_bytes()
+            for label, data in {
+                "version": bytes(8) + pristine[8:],
+                "rows": pristine[:8] + b"\xff" * 8 + pristine[16:],
+                "nnz": pristine[:16] + b"\xff" * 8 + pristine[24:],
+                "truncated": pristine[:-1],
+                "trailing": pristine + b"!",
+                "offset": pristine[:32] + b"\xff" * 8 + pristine[40:],
+                "payload": pristine[:-9] + bytes([pristine[-9] ^ 1]) + pristine[-8:],
+                "checksum": pristine[:-1] + bytes([pristine[-1] ^ 1]),
+            }.items():
+                with self.subTest(kind=kind, label=label):
+                    path.write_bytes(data)
+                    self.assertIn(f"{kind} cache wrote:", self.cached("repaired"))
+                    self.assertEqual(path.read_bytes(), pristine)
+                    self.assertEqual(self.results("before"), self.results("repaired"))
+
+    def test_oversized_sparse_cache_is_repaired(self):
+        self.cached("before")
+        pristine = self.history.read_bytes()
+        # A corrupt nnz and a matching length cannot justify more pairs than
+        # could fit in the tiny source file, even if the row count matches.
+        nnz = 1 << 16
+        with self.history.open("r+b") as f:
+            f.seek(16)
+            f.write(nnz.to_bytes(8, sys.byteorder))
+            f.truncate(len(pristine) + (nnz - 2) * 8)
+        self.assertIn("History cache wrote:", self.cached("repaired"))
+        self.assertEqual(self.history.read_bytes(), pristine)
+
+    def test_concurrent_writers_and_empty_models(self):
+        # All self loops in one model. Blank rows and duplicate edges in another.
+        self.model.write_text("\n" * 6)
+        self.model.with_name("second.model").write_text("2 1 2 2\n\n\n5 1\n\n\n")
+        self.command("text", cached=False)
+        names = [f"run{i}" for i in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(self.cached, names))
+        self.assertEqual(self.cached("warm").count("cache hit:"), 6)
+        self.assertEqual(sum(p.is_file() for p in self.cache.rglob("*")), 6)
+        for name in [*names, "warm"]:
+            self.assertEqual(self.results(name), self.results("text"))
 
 
 if __name__ == "__main__":
