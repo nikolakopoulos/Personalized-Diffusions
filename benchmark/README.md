@@ -211,6 +211,51 @@ The CMake executable is `perdif_benchmark`. All three policies use the same synt
 
 The [synthetic runs](results/traversal-m4.txt) show why push remains the default. At 65,536 items and degree 16, two steps took about 3.8 ms with either push or auto, while auto added 4.6 ms of construction. Six steps took 52.4 ms with push and 44.1 ms with auto. The [report](../output/pdf/perdif-optimizations.pdf#page=15) explains the index size and direction choice.
 
+## Parallel candidate loading
+
+[Phase V-D](../output/pdf/perdif-optimizations.pdf#page=18) compares one, two and four input threads. `--threads` sets the compute worker counts for the experiment. Each fresh process completes loading before starting computation. The learner uses Yahoo Dictionary with three steps, one-hot loss, the hull solver, automatic traversal and one BLAS thread.
+
+```sh
+make -j2 all perdif_compare
+python3 benchmark/systems.py --candidate-loading --threads 1 4 10 --reps 6 \
+  --json candidates.json
+```
+
+The driver checks the data manifest when present and starts from a separate empty cache for each input budget. The three cache builds must agree on the SHA-256 digest of every file. The cold samples run once each in fixed order and do not enter the medians. All subsequent runs reuse the serial build. Use `--reps 0` to run only the builds and correctness checks.
+
+At each compute worker count the driver profiles each input budget, checks the numbers of split readers and checksum helpers, then times fresh processes with profiling and score output off. Each trial rotates the starting budget. A multiple of three repetitions balances the order. The driver rejects cache misses and thread creation failures on these warm runs. It checks weights, continuation probabilities, per-user results and mean metrics throughout. The first set of profiles also compares the saved scores and ranks at CLI precision.
+
+### Measured loading and wall time
+
+The [54 raw trials and profiles](results/candidates-m4.json) used Apple Clang 21.0.0, the default Make flags, Accelerate and macOS 27.2.1 on a 10-core Apple M4 with 16 GiB of memory. Each entry shows **input / wall time in milliseconds**. Ratios use the unrounded medians.
+
+| Compute workers | 1 input thread | 2 input threads | 4 input threads | Input speedup, 1 to 4 | Wall speedup, 1 to 4 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 66.9 / 616.6 | 38.2 / 599.4 | 26.3 / 581.2 | 2.54× | 1.06× |
+| 4 | 67.3 / 233.2 | 45.5 / 217.4 | 27.0 / 193.4 | 2.49× | 1.21× |
+| 10 | 69.8 / 182.2 | 41.7 / 155.3 | 31.0 / 142.0 | 2.25× | 1.28× |
+
+Each mode uses the same buffered source reader and compact-ID decoding loop. The comparison isolates the input budget within this build. Results may differ on storage with lower read concurrency. Use [the profile fields](../DATA.md#outputs) to distinguish elapsed candidate time from overlapping checksum, decoding and validation work.
+
+### Verify parallel loading before rounding
+
+The following commands prime the cache with serial input and compare four input threads plus automatic traversal against serial text input plus push. Both paths in each comparison use the same loss and solver. Use a fresh directory for a cold build.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+cache=$(mktemp -d)
+./perdif_learn -input_threads=1 -cache_dir="$cache" -cache_inputs \
+  -strategy=dictionary -solver=hull -max_walk=3 -output_dir="$cache/output"
+for solver in hull projected; do
+  for loss in '' '-bpr_fit'; do
+    ./perdif_compare traversal -strategy=dictionary -max_walk=3 -solver="$solver" \
+      $loss -traversal=auto -input_threads=4 -cache_dir="$cache" -cache_inputs
+  done
+done
+```
+
+The [four comparisons](results/candidate-checks-m4.txt) found zero maximum differences in fitted weights, continuation probabilities and 7,307,000 test scores per run. All 7,307 target ranks agreed in every run.
+
 ## Experimental solvers
 
 [Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).

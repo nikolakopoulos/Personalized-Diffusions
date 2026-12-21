@@ -1,0 +1,32 @@
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference_input_threads=1 input_threads=4 cache_inputs=1
+reference=text-push traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.407138999 batch_fit_s=0.315279998 reference_score_s=0.338270999 batch_score_s=0.244300003
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference_input_threads=1 input_threads=4 cache_inputs=1
+reference=text-push traversal=auto solver=hull strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.429903999 batch_fit_s=0.332661997 reference_score_s=0.332625998 batch_score_s=0.239300006
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference_input_threads=1 input_threads=4 cache_inputs=1
+reference=text-push traversal=auto solver=projected strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+reference_fit_s=1.720364003 batch_fit_s=1.621803001 reference_score_s=0.336868002 batch_score_s=0.246700998
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference_input_threads=1 input_threads=4 cache_inputs=1
+reference=text-push traversal=auto solver=projected strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+reference_fit_s=0.571924002 batch_fit_s=0.476003998 reference_score_s=0.338019994 batch_score_s=0.246790997
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0

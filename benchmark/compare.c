@@ -149,6 +149,7 @@ int main(int argc, char **argv) {
                  "traversal compares text push against the same solver with -traversal=auto\n"
                  "or pull, optionally using -cache_dir=PATH -cache_inputs and -solver=hull.\n"
                  "Data: -dataset=NAME -input_dir=PATH -cache_dir=PATH -max_walk=K\n"
+                 "Use -input_threads=N to load candidates. The traversal reference stays serial.\n"
                  "Fit options: -strategy={single-best|free|dictionary|ppr|hk} -bpr_fit\n"
                  "Example: perdif_compare projection -strategy=dictionary -max_walk=3\n"
                  "Except in hull mode, changed ranks or absolute errors above 1e-8 fail.\n"
@@ -188,6 +189,7 @@ int main(int argc, char **argv) {
         options_t base = o;
         base.cache_dir = NULL;
         base.cache_inputs = false;
+        base.input_threads = 1;
         base.traversal = PERDIF_TRAVERSAL_PUSH;
         reference = load_dataset(&base);
         if (reference.n_users != data.n_users || reference.n_items != data.n_items ||
@@ -205,6 +207,9 @@ int main(int argc, char **argv) {
     if (traversal) {
         runs[0].projection = o.projection;
         runs[0].solver = runs[1].solver = o.solver;
+        if (o.input_threads)
+            printf("reference_input_threads=1 input_threads=%zu cache_inputs=%d\n",
+                   o.input_threads, o.cache_inputs);
         printf("reference=text-push traversal=%s solver=%s strategy=%s loss=%s\n",
                o.traversal_name, o.solver_name ? o.solver_name : "projected",
                o.strategy_name, o.loss == PERDIF_PAIRWISE ? "pairwise" : "rmse");
