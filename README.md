@@ -82,15 +82,18 @@ The commands process up to eight users together. Each worker reuses its walk buf
 
 - Add `-cache_dir=data/out/yahoo-cache` to reuse [parsed candidate lists](DATA.md#reuse-candidate-lists). The first run builds the cache. Later runs check the original files for changes.
 - Add `-cache_inputs` alongside `-cache_dir` to [reuse parsed models and histories](DATA.md#cache-models-and-histories).
+- Use `-input_threads=4` to [load and check candidates concurrently](DATA.md#load-candidates-in-parallel) in the learner, or `-input_threads=2` for model selection. The default is serial loading.
 - Try `-traversal=auto` for walks that reach most items after a few steps. It builds one [incoming index](docs/library.md#choose-a-traversal) per model and chooses a direction at each step. The default `push` needs less memory.
 - Use `-profile` to [time loading, fitting, scoring and evaluation](DATA.md#outputs). Use `-reference` to compare the default fit with the scalar implementation.
 - Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
 
 With the hull solver fixed, the [Phase V Yahoo study](benchmark/README.md#input-caching-and-traversal) reduced median wall time from **0.867 s to 0.639 s** with one worker and **0.261 s to 0.202 s** with ten on an Apple M4. The comparison adds model and history caching plus automatic traversal to a warm candidate cache. All 7,307 target ranks agreed. The solver study above used a separate set of runs.
 
+In the [parallel loading benchmark](benchmark/README.md#parallel-candidate-loading), four input threads reduced median input time from **69.8 to 31.0 ms** and wall time from **182.2 to 142.0 ms** with ten compute workers. This comparison used the same executable and a warm cache for both settings. On first use, the command builds the cache.
+
 ```sh
 ./perdif_learn -strategy=dictionary -max_walk=3 -solver=hull \
-  -cache_dir=data/out/yahoo-cache -cache_inputs -traversal=auto -profile \
+  -cache_dir=data/out/yahoo-cache -cache_inputs -input_threads=4 -traversal=auto -profile \
   -output_dir=data/out/hull-auto
 ```
 

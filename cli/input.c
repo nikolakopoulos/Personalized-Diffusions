@@ -14,12 +14,14 @@
 #include <unistd.h>
 
 #include "cli.h"
+#include "input_threads.h"
 
 typedef struct {
     const char *path;
     FILE *file;
     char *line, *next;
     size_t capacity, row, length;
+    int io_error;
 } reader_t;
 
 static void *resize(void *array, size_t count, size_t size) {
@@ -31,17 +33,22 @@ static void *resize(void *array, size_t count, size_t size) {
 
 static reader_t reader(const char *path) {
     FILE *file = fopen(path, "r");
-    if (!file)
-        fail("%s: %s", path, strerror(errno));
-    return (reader_t){.path = path, .file = file};
+    return (reader_t){.path = path, .file = file, .io_error = file ? 0 : errno};
+}
+
+static void close_reader(reader_t *r) {
+    if (r->file && fclose(r->file) && !r->io_error)
+        r->io_error = errno;
+    free(r->line);
 }
 
 static bool read_row(reader_t *r) {
+    if (!r->file)
+        return false;
     ssize_t length = getline(&r->line, &r->capacity, r->file);
     if (length < 0) {
-        if (!feof(r->file) || fclose(r->file))
-            fail("%s: %s", r->path, strerror(errno));
-        free(r->line);
+        if (!feof(r->file) || ferror(r->file))
+            r->io_error = errno ? errno : EIO;
         return false;
     }
     ++r->row;
@@ -57,15 +64,18 @@ static bool more_pairs(reader_t *r) {
     return *r->next != '\0';
 }
 
+static const char bad_index[] = "expected a positive one-based index";
+
 // Convert one-based item and user IDs to array indices exactly once.
-static uint64_t read_index(reader_t *r) {
+static bool read_index(reader_t *r, uint64_t *id) {
     char *start = r->next;
     errno = 0;
     uintmax_t value = strtoumax(start, &r->next, 10);
     if (errno || *start == '-' || !value || value > UINT64_MAX || !strchr(separators, *r->next))
-        fail("%s:%zu: expected a positive one-based index", r->path, r->row);
+        return false;
     r->next += strspn(r->next, separators);
-    return value - 1;
+    *id = value - 1;
+    return true;
 }
 
 static double read_weight(reader_t *r) {
@@ -111,7 +121,8 @@ static matrix_t read_matrix(const char *path, bool weighted, const char *cache) 
                 if (weighted)
                     matrix.weights = resize(matrix.weights, edges, sizeof(*matrix.weights));
             }
-            matrix.columns[matrix.nnz] = read_index(&r);
+            if (!read_index(&r, &matrix.columns[matrix.nnz]))
+                fail("%s:%zu: %s", path, r.row, bad_index);
             double value = read_weight(&r);
             if (weighted)
                 matrix.weights[matrix.nnz] = value;
@@ -119,6 +130,9 @@ static matrix_t read_matrix(const char *path, bool weighted, const char *cache) 
         }
         matrix.offsets[r.row] = matrix.nnz;
     }
+    close_reader(&r);
+    if (r.io_error)
+        fail("%s: %s", path, strerror(r.io_error));
     if (!r.row)
         fail("%s: empty input matrix", path);
     matrix.rows = r.row;
@@ -195,90 +209,199 @@ static void load_models(dataset_t *data, const char *directory, const options_t 
 
 // Transpose from file order to contiguous, per-user candidate lists. Each
 // list starts with the target. Repeated sampled negatives retain their order.
-static void load_candidates(split_t *split, const char *path, size_t users, size_t items,
-                            uint64_t *source_hash) {
-    reader_t r = reader(path);
+static const char *load_candidates(reader_t *r, split_t *split, size_t users, size_t items,
+                                   uint64_t *source_hash) {
     split->candidates = allocate(users, sizeof(*split->candidates));
     size_t capacity = 0;
-    while (read_row(&r)) {
+    while (read_row(r)) {
         if (source_hash)
-            *source_hash = cache_hash(*source_hash, r.line, r.length);
-        if (r.row > capacity) {
+            *source_hash = cache_hash(*source_hash, r->line, r->length);
+        if (r->row > capacity) {
             capacity = capacity ? product(capacity, 2) : 8;
             for (size_t u = 0; u < users; ++u)
                 split->candidates[u] = resize(split->candidates[u], capacity, sizeof(uint64_t));
         }
         size_t u = 0;
-        while (more_pairs(&r)) {
-            if (u >= users || read_index(&r) != u)
-                fail("%s:%zu: expected users in ascending ID order", path, r.row);
-            uint64_t item = read_index(&r);
+        while (more_pairs(r)) {
+            uint64_t user, item;
+            if (!read_index(r, &user))
+                return bad_index;
+            if (u >= users || user != u)
+                return "expected users in ascending ID order";
+            if (!read_index(r, &item))
+                return bad_index;
             if (item >= items)
-                fail("%s:%zu: candidate item ID exceeds item model size", path, r.row);
-            split->candidates[u++][r.row - 1] = item;
+                return "candidate item ID exceeds item model size";
+            split->candidates[u++][r->row - 1] = item;
         }
         if (u != users)
-            fail("%s:%zu: expected one candidate for each user", path, r.row);
+            return "expected one candidate for each user";
     }
-    if (r.row < 2)
-        fail("%s: expected a target row and at least one negative row", path);
-    split->count = r.row;
+    if (r->row < 2)
+        return "expected a target row and at least one negative row";
+    split->count = r->row;
+    return NULL;
 }
 
-static split_t load_split(dataset_t *data, const char *ratings, const char *candidates,
-                          const options_t *options) {
-    double start = options->profile ? seconds() : 0;
-    char *history_cache = options->cache_inputs ? cache_path(options->cache_dir, ratings) : NULL;
-    matrix_t history = read_matrix(ratings, false, history_cache);
-    if (data->n_users && history.rows != data->n_users)
-        fail("%s: user count differs from the training matrix", ratings);
-    data->n_users = history.rows;
-    split_t split = {.offsets = history.offsets, .items = history.columns};
-    if (options->profile) {
-        double now = seconds();
-        data->history_seconds += now - start;
-        start = now;
-    }
-    char *cache = cache_path(options->cache_dir, candidates);
-    bool hit = cache && read_candidate_cache(cache, candidates, &split, data->n_users, data->n_items);
-    uint64_t source_hash = CACHE_HASH_INIT;
-    if (!hit)
-        load_candidates(&split, candidates, data->n_users, data->n_items, cache ? &source_hash : NULL);
+// Defer errors until all input threads have returned. Paths remain owned by
+// the caller, and formatting system errors never needs a shared worker buffer.
+typedef struct {
+    const char *path, *message;
+    size_t row;
+    uint64_t id;
+    int io_error;
+} input_error_t;
 
-    // Fail before starting any workers if labels leaked into a user history.
-    size_t *seen = allocate(data->n_items, sizeof(*seen));
-    for (size_t u = 0; u < data->n_users; ++u) {
-        if (split.offsets[u] == split.offsets[u + 1])
-            fail("%s:%zu: expected at least one interaction", ratings, u + 1);
-        for (size_t j = split.offsets[u]; j < split.offsets[u + 1]; ++j) {
-            uint64_t item = split.items[j];
-            if (item >= data->n_items || seen[item] == u + 1)
-                fail("%s:%zu: %s item ID %" PRIu64, ratings, u + 1,
-                     item >= data->n_items ? "out-of-range" : "duplicate", item + 1);
+static void check_input(input_error_t e) {
+    if (e.io_error)
+        fail("%s: %s", e.path, strerror(e.io_error));
+    if (!e.message)
+        return;
+    if (e.id)
+        fail("%s:%zu: %s %" PRIu64, e.path, e.row, e.message, e.id);
+    if (e.row)
+        fail("%s:%zu: %s", e.path, e.row, e.message);
+    fail("%s: %s", e.path, e.message);
+}
+
+// Each loader owns one split, including its history marks and timing
+// counters. Model dimensions and user counts are fixed before either starts.
+typedef struct {
+    split_t *split;
+    const char *candidates;
+    char *cache, *ratings, *history_cache;
+    matrix_t history;
+    size_t users, items;
+    bool parallel_check, profile, hit;
+    uint64_t source_hash;
+    candidate_profile_t times;
+    input_error_t error;
+} candidate_task_t;
+
+static input_error_t validate_split(const candidate_task_t *t, size_t *seen) {
+    const split_t *split = t->split;
+    for (size_t u = 0; u < t->users; ++u) {
+        if (split->offsets[u] == split->offsets[u + 1])
+            return (input_error_t){t->ratings, "expected at least one interaction", u + 1, 0, 0};
+        for (size_t j = split->offsets[u]; j < split->offsets[u + 1]; ++j) {
+            uint64_t item = split->items[j];
+            if (item >= t->items)
+                return (input_error_t){t->ratings, "out-of-range item ID", u + 1, item + 1, 0};
+            if (seen[item] == u + 1)
+                return (input_error_t){t->ratings, "duplicate item ID", u + 1, item + 1, 0};
             seen[item] = u + 1;
         }
-        for (size_t j = 0; j < split.count; ++j) {
-            uint64_t item = split.candidates[u][j];
-            if (seen[item] == u + 1 || (j && item == split.candidates[u][0]))
-                fail("%s:%zu: invalid candidate for user %zu", candidates, j + 1, u + 1);
+        for (size_t j = 0; j < split->count; ++j) {
+            uint64_t item = split->candidates[u][j];
+            if (seen[item] == u + 1 || (j && item == split->candidates[u][0]))
+                return (input_error_t){t->candidates, "invalid candidate for user", j + 1, u + 1, 0};
         }
     }
+    return (input_error_t){0};
+}
+
+static void *read_candidates(void *arg) {
+    candidate_task_t *t = arg;
+    t->source_hash = CACHE_HASH_INIT;
+    t->hit = t->cache && read_candidate_cache(t->cache, t->candidates, t->split, t->users,
+                                               t->items, t->parallel_check,
+                                               t->profile ? &t->times : NULL);
+    if (!t->hit) {
+        reader_t r = reader(t->candidates);
+        const char *error = load_candidates(&r, t->split, t->users, t->items,
+                                            t->cache ? &t->source_hash : NULL);
+        close_reader(&r);
+        if (error || r.io_error) {
+            t->error = (input_error_t){r.path, error, r.row, 0, r.io_error};
+            return NULL;
+        }
+    }
+    double start = t->profile ? seconds() : 0;
+    size_t *seen = allocate(t->items, sizeof(*seen));
+    t->error = validate_split(t, seen);
     free(seen);
-    if (cache) {
-        if (!hit)
-            write_candidate_cache(cache, source_hash, &split, data->n_users, data->n_items);
-        fprintf(stderr, "Candidate cache %s: %s\n", hit ? "hit" : "wrote", candidates);
-        free(cache);
+    if (t->profile)
+        t->times.validation = seconds() - start;
+    return NULL;
+}
+
+static void prepare_split(candidate_task_t *t, dataset_t *data, const options_t *options,
+                          const char *name) {
+    t->ratings = join_path(options->input_dir, name, "");
+    if (options->cache_inputs)
+        t->history_cache = cache_path(options->cache_dir, t->ratings);
+    t->history = read_matrix(t->ratings, false, t->history_cache);
+    if (data->n_users && t->history.rows != data->n_users)
+        fail("%s: user count differs from the training matrix", t->ratings);
+    data->n_users = t->history.rows;
+    t->split->offsets = t->history.offsets;
+    t->split->items = t->history.columns;
+    t->users = data->n_users;
+    t->items = data->n_items;
+    t->cache = cache_path(options->cache_dir, t->candidates);
+    t->profile = options->profile;
+}
+
+static void load_splits(dataset_t *data, const options_t *options, const char *cv) {
+    size_t count = options->selection ? 1 : 2;
+    candidate_task_t tasks[2] = {
+        {.split = &data->train, .candidates = cv},
+        {.split = &data->test, .candidates = data->test_path},
+    };
+    double start = options->profile ? seconds() : 0;
+    for (size_t i = 0; i < count; ++i) {
+        prepare_split(&tasks[i], data, options, i ? "R_full.csr" : "R.csr");
+        // Assign one loader per split before adding a source check to each.
+        // The calling thread counts towards the input budget.
+        tasks[i].parallel_check = options->input_threads > count + i;
     }
     if (options->profile) {
         double now = seconds();
-        data->candidate_seconds += now - start;
+        data->history_seconds = now - start;
         start = now;
     }
-    finish_matrix(history_cache, ratings, &history);
-    if (options->profile)
-        data->history_seconds += seconds() - start;
-    return split;
+
+    pthread_t thread;
+    bool parallel = count == 2 && options->input_threads >= 2 &&
+                    start_input_thread(&thread, read_candidates, &tasks[1]);
+    data->split_workers = parallel ? 2 : 1;
+    read_candidates(&tasks[0]);
+    if (parallel)
+        join_input_thread(thread);
+    check_input(tasks[0].error);
+    if (count == 2) {
+        if (!parallel)
+            read_candidates(&tasks[1]);
+        check_input(tasks[1].error);
+    }
+
+    // No candidate or history file is published until both splits pass.
+    // Keep writes and cache diagnostics in input order, even on cold runs.
+    for (size_t i = 0; i < count; ++i) {
+        candidate_task_t *t = &tasks[i];
+        if (t->cache) {
+            if (!t->hit)
+                write_candidate_cache(t->cache, t->source_hash, t->split, t->users, t->items);
+            fprintf(stderr, "Candidate cache %s: %s\n", t->hit ? "hit" : "wrote", t->candidates);
+            free(t->cache);
+        }
+        if (options->profile) {
+            double now = seconds();
+            data->candidate_seconds += now - start;
+            start = now;
+            data->candidate_profile.source += t->times.source;
+            data->candidate_profile.payload += t->times.payload;
+            data->candidate_profile.validation += t->times.validation;
+            data->candidate_profile.checksum_workers += t->times.checksum_workers;
+        }
+        finish_matrix(t->history_cache, t->ratings, &t->history);
+        free(t->ratings);
+        if (options->profile) {
+            double now = seconds();
+            data->history_seconds += now - start;
+            start = now;
+        }
+    }
 }
 
 dataset_t load_dataset(const options_t *options) {
@@ -292,15 +415,9 @@ dataset_t load_dataset(const options_t *options) {
         data.model_seconds = seconds() - start;
     free(path);
 
-    char *ratings = join_path(dir, "R.csr", "");
-    char *cv = join_path(dir, "CV.csr", "");
     if (options->cache_dir)
         ensure_directory(options->cache_dir);
-    data.train = load_split(&data, ratings, cv, options);
-    free(ratings);
-    free(cv);
     if (!options->selection) {
-        char *full = join_path(dir, "R_full.csr", "");
         data.test_path = join_path(dir, "TestSet.csr", "");
         if (options->legacy_test && access(data.test_path, F_OK) != 0 && errno == ENOENT &&
             access(options->legacy_test, F_OK) == 0) {
@@ -311,9 +428,10 @@ dataset_t load_dataset(const options_t *options) {
             if (!data.test_path)
                 fail("Cannot allocate test path");
         }
-        data.test = load_split(&data, full, data.test_path, options);
-        free(full);
     }
+    char *cv = join_path(dir, "CV.csr", "");
+    load_splits(&data, options, cv);
+    free(cv);
     printf("Loaded %zu users, %zu items, %zu model(s) from %s\n", data.n_users, data.n_items,
            data.n_models, dir);
     return data;

@@ -29,6 +29,21 @@ Add `-cache_inputs` alongside `-cache_dir=PATH` to cache the parsed sparse matri
 
 The matrices preserve row offsets and item IDs in source order. Model entries also retain the raw double weights. A hit skips parsing, then runs the usual normalization, item bounds, duplicate-history and split checks. Changing the traversal or solver can reuse every entry. The incoming graph index is built in memory only. The full Yahoo learner cache occupies about 63.6 MiB. Use a writable directory outside the input model directories and keep the original text available.
 
+### Load candidates in parallel
+
+`-input_threads=N` sets a positive limit for the input stage, including the calling thread. The default is one. Both commands finish loading before starting their compute workers. Changing `-input_threads` leaves `-usr_threads` and `-num_threads` unchanged.
+
+| Budget | Learner | Model selection |
+| ---: | --- | --- |
+| 1 | Read validation and test in sequence | Read validation |
+| 2 | Load and validate the two splits concurrently | Overlap validation source and payload checks |
+| 3 | Also overlap the validation source and payload checks | Same as 2 |
+| 4 or more | Overlap the source and payload checks on both splits | Same as 2 |
+
+The extra checksum workers need a candidate cache entry with plausible dimensions, an exact file length and a regular source file large enough for the declared pairs. They check the complete original bytes while the corresponding split reader verifies and decodes the binary rows. A stale source discards the decoded rows. A damaged payload also triggers a fresh parse. With no cache or on a first run, the learner can still parse both text files concurrently. If the OS declines a helper thread, the caller completes its work and prints a warning.
+
+Each split has its own history marks. After joining all input threads, the learner reports candidate errors in validation-then-test order. It publishes candidate and history caches only after both splits pass. The model cache is independent. Parallel validation uses one extra array of `size_t` marks per additional split reader, with one entry per item.
+
 ## Inputs
 
 | Path | Contents | Used by |
@@ -81,9 +96,18 @@ For a complete six-item example with expected predictions, see [the command-line
 
 Both programs create their output directory and its subdirectories as needed. Each completed run writes a two-column metadata file, `learn.tsv` or `mselect.tsv`. It records the input path, dimensions, candidate counts, maximum walk length, evaluation cutoff, worker count, score-saving option and model order. The learner also records the test path, strategy and loss. Paths and names escape backslashes, tabs and line breaks as `\\`, `\t`, `\r` and `\n`.
 
-The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`. Enabling `-cache_inputs` adds `cache_inputs=1`. An explicit `-traversal=push|pull|auto` adds `traversal` and requires batch mode. The default is push.
+The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`. Enabling `-cache_inputs` adds `cache_inputs=1`. An explicit `-traversal=push|pull|auto` adds `traversal` and requires batch mode. The default is push. An explicit `-input_threads=N` records the requested budget as `input_threads`.
 
-Use `-profile` with either command for one extra line on standard output. Each value is in seconds. The command measures `model` (including indexing), `history` and `candidates` (including split validation) sequentially. It sums worker elapsed times for `fit` (training walks and optimization), `score` (test walks and score accumulation) and `evaluate` (ranking and any score copies). For model selection `fit` is zero and `score` covers validation walks. Workers overlap, so use the ordinary elapsed time line to measure speedup. Profiling leaves output files unchanged.
+Use `-profile` with either command for one extra line on standard output. Profiling leaves output files unchanged.
+
+| Fields | Meaning |
+| --- | --- |
+| `model`, `history`, `candidates` | Elapsed seconds for model loading and indexing, histories, and the entire candidate stage including validation. |
+| `source`, `payload`, `validation` | Total seconds spent checking candidate source files, verifying and decoding cache payloads, and checking splits. The first two exclude text parsing and cache writes. These timings can overlap. |
+| `split_workers`, `checksum_workers` | Split readers including the caller, and auxiliary source checks actually launched. These are counts. |
+| `fit`, `score`, `evaluate` | Summed worker seconds for training walks and optimization, scoring, and ranking including any score copies. For model selection `fit` is zero and `score` covers validation walks. |
+
+Use the ordinary input and compute time lines for elapsed times. Summing the per-worker measurements can double-count concurrent work.
 
 In the following table, `<model>` is the entire input model filename. Parameter and score matrices contain one row per user in input order, without a header.
 

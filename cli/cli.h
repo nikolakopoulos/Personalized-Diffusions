@@ -24,6 +24,7 @@ typedef struct {
     perdif_projection projection;
     perdif_traversal traversal;
     size_t k, user_threads, total_threads;
+    size_t input_threads; // Zero when omitted. One caller loads inputs by default.
     bool selection, save_scores, reference, diagnostics;
     bool cache_inputs, profile;
 } options_t;
@@ -39,12 +40,20 @@ typedef struct {
     uint64_t **candidates; // Indexed by user, then by candidate.
 } split_t;
 
+// Candidate substage times are summed across splits, which can overlap.
+typedef struct {
+    double source, payload, validation;
+    size_t checksum_workers;
+} candidate_profile_t;
+
 typedef struct {
     item_model_t *models;
     size_t n_models, n_items, n_users;
     split_t train, test;
     char *test_path;
     double model_seconds, history_seconds, candidate_seconds;
+    candidate_profile_t candidate_profile;
+    size_t split_workers;
 } dataset_t;
 
 typedef struct {
@@ -79,7 +88,7 @@ uint64_t cache_hash(uint64_t hash, const void *bytes, size_t length);
 bool read_matrix_cache(const char *path, const char *source, matrix_t *matrix);
 void write_matrix_cache(const char *path, const matrix_t *matrix);
 bool read_candidate_cache(const char *path, const char *source, split_t *split, size_t users,
-                          size_t items);
+                          size_t items, bool parallel, candidate_profile_t *profile);
 void write_candidate_cache(const char *path, uint64_t source_hash, const split_t *split,
                            size_t users, size_t items);
 

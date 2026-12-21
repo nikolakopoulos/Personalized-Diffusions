@@ -302,9 +302,12 @@ int run_command(int argc, char **argv, bool selection) {
     printf("%s with %zu worker(s) in %.6f sec\n",
            selection ? "Validated models" : "Fitted and evaluated", workers, elapsed);
     if (args.profile)
-        printf("Profile model=%.9f history=%.9f candidates=%.9f fit=%.9f score=%.9f evaluate=%.9f\n",
+        printf("Profile model=%.9f history=%.9f candidates=%.9f fit=%.9f score=%.9f evaluate=%.9f "
+               "source=%.9f payload=%.9f validation=%.9f split_workers=%zu checksum_workers=%zu\n",
                data.model_seconds, data.history_seconds, data.candidate_seconds, times.fit,
-               times.score, times.evaluate);
+               times.score, times.evaluate, data.candidate_profile.source,
+               data.candidate_profile.payload, data.candidate_profile.validation,
+               data.split_workers, data.candidate_profile.checksum_workers);
     write_results(&args, &data, out, workers);
     for (size_t i = 0; i < data.n_models; ++i) {
         free(out[i].theta);

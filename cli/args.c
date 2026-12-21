@@ -27,6 +27,7 @@ static void usage(bool selection) {
            "  -output_dir=PATH  Write this run's results under PATH\n"
            "  -cache_dir=PATH   Reuse validated binary candidate lists under PATH\n"
            "  -cache_inputs     Also cache model and history CSR (requires -cache_dir)\n"
+           "  -input_threads=N  Candidate loading budget (default 1, up to 4 useful)\n"
            "  -traversal=MODE   push (default), pull or auto (batch only)\n"
            "  -profile          Report input wall times and summed worker times\n"
            "  -reference        Use the scalar reference implementation\n"
@@ -74,6 +75,7 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"usr_threads", required_argument, NULL, 'u'},
                                             {"num_threads", required_argument, NULL, 'n'},
                                             {"dataset", required_argument, NULL, 'd'},
+                                            {"input_threads", required_argument, NULL, 'L'},
                                             {"input_dir", required_argument, NULL, 'I'},
                                             {"output_dir", required_argument, NULL, 'O'},
                                             {"cache_dir", required_argument, NULL, 'C'},
@@ -159,6 +161,9 @@ options_t parse_options(int argc, char **argv, bool selection) {
             name = optarg;
             if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
                 fail("Expected a dataset directory name, got '%s'", name);
+            break;
+        case 'L':
+            args.input_threads = positive_int("input_threads", optarg);
             break;
         case 'I':
             input = optarg;

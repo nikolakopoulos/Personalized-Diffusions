@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "cli.h"
+#include "input_threads.h"
 
 #define CACHE_V1 UINT64_C(0x504443414E440001)
 enum { FORMAT, USERS, ITEMS, COUNT, SOURCE_HASH, HEADER_WORDS };
@@ -41,7 +42,10 @@ uint64_t cache_hash(uint64_t seed, const void *bytes, size_t length) {
 static bool matches_source(const char *source, uint64_t expected, size_t count, size_t pairs) {
     FILE *file = fopen(source, "rb");
     if (!file)
-        fail("%s: %s", source, strerror(errno));
+        return false; // Let the text reader report any source error.
+    // Yahoo candidate lines span tens of KiB. Let stdio use larger reads
+    // where supported. The checksum still consumes one exact line at a time.
+    (void)setvbuf(file, NULL, _IOFBF, 256 * 1024);
     uint64_t hash = CACHE_HASH_INIT;
     char *line = NULL;
     size_t capacity = 0, rows = 0;
@@ -53,8 +57,9 @@ static bool matches_source(const char *source, uint64_t expected, size_t count, 
         ++rows;
     }
     free(line);
-    if (!feof(file) || fclose(file))
-        fail("%s: cannot read source", source);
+    bool complete = feof(file) && !ferror(file);
+    if (fclose(file) || !complete)
+        return false;
     // Each parsed pair needs at least two characters. Even a sparse cache
     // file with a plausible length cannot inflate allocations past this bound.
     return hash == expected && rows == count && pairs <= bytes / 2;
@@ -76,23 +81,18 @@ static size_t id_width(size_t items) {
     return items <= UINT32_MAX ? sizeof(uint32_t) : sizeof(uint64_t);
 }
 
-// Read only the header until both the file dimensions and the source check
-// out. The trailer is the checksum of the header and all candidate IDs.
-static bool read_rows(FILE *file, const char *source, split_t *split, size_t users, size_t items) {
-    uint64_t header[HEADER_WORDS], trailer;
-    size_t overhead = sizeof(header) + sizeof(trailer);
-    if (fread(header, sizeof(header), 1, file) != 1 ||
-        header[FORMAT] != CACHE_V1 || header[USERS] != users || header[ITEMS] != items ||
-        header[COUNT] < 2 || header[COUNT] > (SIZE_MAX - overhead) / sizeof(uint64_t) / users)
-        return false;
-    size_t count = (size_t)header[COUNT], width = id_width(items);
-    struct stat st;
-    if (fstat(fileno(file), &st) || st.st_size < 0 ||
-        (uintmax_t)st.st_size != overhead + users * count * width ||
-        !matches_source(source, header[SOURCE_HASH], count, users * count))
-        return false;
+static void discard_rows(uint64_t **rows, size_t users) {
+    if (rows) {
+        for (size_t u = 0; u < users; ++u)
+            free(rows[u]);
+        free(rows);
+    }
+}
 
-    uint64_t hash = cache_hash(CACHE_HASH_INIT, header, sizeof(header));
+static uint64_t **decode_rows(FILE *file, const uint64_t *header, size_t users, size_t items) {
+    size_t count = (size_t)header[COUNT], width = id_width(items);
+    uint64_t trailer;
+    uint64_t hash = cache_hash(CACHE_HASH_INIT, header, HEADER_WORDS * sizeof(*header));
     uint64_t **rows = allocate(users, sizeof(*rows));
     uint32_t *compact = items <= UINT32_MAX ? allocate(count, sizeof(*compact)) : NULL;
     for (size_t u = 0; u < users; ++u) {
@@ -100,34 +100,102 @@ static bool read_rows(FILE *file, const char *source, split_t *split, size_t use
         void *row = compact ? (void *)compact : (void *)rows[u];
         if (!read_block(file, row, count * width, &hash))
             goto invalid;
-        for (size_t j = 0; j < count; ++j) {
-            if (compact)
+        // Check a whole row while widening the IDs. Keep the loop free
+        // of early exits so a compiler can vectorize the common case.
+        int invalid_id = 0;
+        if (compact) {
+            for (size_t j = 0; j < count; ++j) {
                 rows[u][j] = compact[j];
-            if (rows[u][j] >= items)
-                goto invalid;
+                invalid_id |= compact[j] >= (uint32_t)items;
+            }
+        } else {
+            for (size_t j = 0; j < count; ++j)
+                invalid_id |= rows[u][j] >= items;
         }
+        if (invalid_id)
+            goto invalid;
     }
     if (fread(&trailer, sizeof(trailer), 1, file) != 1 || hash != trailer)
         goto invalid;
     free(compact);
+    return rows;
+
+invalid:
+    discard_rows(rows, users);
+    free(compact);
+    return NULL;
+}
+
+typedef struct {
+    const char *path;
+    uint64_t expected;
+    size_t count, pairs;
+    bool valid;
+    candidate_profile_t *profile;
+} source_check_t;
+
+static void *check_source(void *arg) {
+    source_check_t *check = arg;
+    double start = check->profile ? seconds() : 0;
+    check->valid = matches_source(check->path, check->expected, check->count, check->pairs);
+    if (check->profile)
+        check->profile->source = seconds() - start;
+    return NULL;
+}
+
+static bool read_rows(FILE *file, const char *source, split_t *split, size_t users, size_t items,
+                      bool parallel, candidate_profile_t *profile) {
+    uint64_t header[HEADER_WORDS];
+    size_t overhead = sizeof(header) + sizeof(uint64_t);
+    if (fread(header, sizeof(header), 1, file) != 1 ||
+        header[FORMAT] != CACHE_V1 || header[USERS] != users || header[ITEMS] != items ||
+        header[COUNT] < 2 || header[COUNT] > (SIZE_MAX - overhead) / sizeof(uint64_t) / users)
+        return false;
+    size_t count = (size_t)header[COUNT], width = id_width(items);
+    struct stat st;
+    if (fstat(fileno(file), &st) || st.st_size < 0 ||
+        (uintmax_t)st.st_size != overhead + users * count * width)
+        return false;
+
+    // Before allocating from an unverified cache header, independently
+    // bound its pair count by the length of a regular source file. For
+    // streams or unknown lengths, finish the source check first as usual.
+    source_check_t check = {.path = source, .expected = header[SOURCE_HASH],
+                            .count = count, .pairs = users * count, .profile = profile};
+    pthread_t thread;
+    bool started = parallel && !stat(source, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                   check.pairs <= (uintmax_t)st.st_size / 2 &&
+                   start_input_thread(&thread, check_source, &check);
+    if (!started) {
+        check_source(&check);
+        if (!check.valid)
+            return false;
+    }
+    double start = profile ? seconds() : 0;
+    uint64_t **rows = decode_rows(file, header, users, items);
+    if (profile)
+        profile->payload = seconds() - start;
+    if (started) {
+        join_input_thread(thread);
+        if (profile)
+            profile->checksum_workers = 1;
+    }
+    // A stale source invalidates even a perfectly intact payload.
+    if (!check.valid || !rows) {
+        discard_rows(rows, users);
+        return false;
+    }
     split->candidates = rows;
     split->count = count;
     return true;
-
-invalid:
-    for (size_t u = 0; u < users; ++u)
-        free(rows[u]);
-    free(rows);
-    free(compact);
-    return false;
 }
 
 bool read_candidate_cache(const char *path, const char *source, split_t *split, size_t users,
-                          size_t items) {
+                          size_t items, bool parallel, candidate_profile_t *profile) {
     FILE *file = fopen(path, "rb");
     if (!file)
         return false;
-    bool hit = read_rows(file, source, split, users, items);
+    bool hit = read_rows(file, source, split, users, items, parallel, profile);
     fclose(file);
     return hit;
 }

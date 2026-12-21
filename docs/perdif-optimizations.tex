@@ -112,7 +112,7 @@ measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 
 \textbf{IV. Compare solvers.} Pages 10--14 cover the experiments and production hull option.
 
-\textbf{V. Profile the learner.} Pages 15--17 cover input caching, traversal and worker scaling.
+\textbf{V. Profile the learner.} Pages 15--19 cover caching, graph traversal and parallel input.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -1108,7 +1108,7 @@ push to auto with all inputs cached reduces compute time from 140 to 101\,ms.}
 \blockend
 \note{Figure 7.}{Auto with all inputs cached. Going from one to ten workers
 speeds up computation by $5.37\times$ and the full command by $3.16\times$.
-Input remains sequential. Wall time also includes launch, cleanup and output.}
+This study loads inputs serially. Pages 18--19 examine parallel loading.}
 
 \subsection{Verify scores before rounding}
 For each combination of projected or hull fitting, one-hot or pairwise
@@ -1123,4 +1123,146 @@ python3 benchmark/systems.py --threads 1 2 4 6 8 10 --reps 4 --json run.json
 ./perdif_compare traversal -strategy=dictionary -solver=hull -max_walk=3
 \end{Verbatim}
 \where[Reproduction]{See \code{benchmark/README.md} for the commands and \code{benchmark/results/} for the raw data.}
+\newpage
+\section{Loading two candidate files in parallel}
+\subsection{V-D  /  Separate the input and compute budgets}
+The learner needs the validation and test candidates before it can start its
+first batch. Each split has its own source file, cache and history. Once
+the histories agree on the number of users, the two readers can proceed
+independently. Input threads finish before the compute workers start.
+
+\blockstart
+\begin{tikzpicture}[x=1cm,y=.58cm,font=\small\sffamily,
+  label/.style={anchor=east,text=Slate},
+  stage/.style={font=\footnotesize\sffamily}]
+\newcommand{\taskbar}[5]{%
+  \filldraw[fill=#4!11,draw=#4,line width=.45pt] (#1,#3-.39) rectangle (#2,#3+.39);
+  \node[stage,text=#4] at ({(#1+#2)/2},#3) {#5};}
+\node[label] at (-.20,7.9) {1 thread};
+\taskbar{0}{2.8}{7.9}{Teal}{CV source}
+\taskbar{2.8}{5.1}{7.9}{Ink}{CV payload}
+\taskbar{5.1}{6.2}{7.9}{Rust}{Check}
+\taskbar{6.2}{9}{7.9}{Teal}{Test source}
+\taskbar{9}{11.3}{7.9}{Ink}{Test payload}
+\taskbar{11.3}{12.4}{7.9}{Rust}{Check}
+\draw[Rule] (-2,7) -- (12.4,7);
+\node[label] at (-.20,5.5) {2 threads};
+\foreach \y/\name in {6/CV,5/Test}{
+ \taskbar{0}{2.8}{\y}{Teal}{\name\ source}
+ \taskbar{2.8}{5.1}{\y}{Ink}{\name\ payload}
+ \taskbar{5.1}{6.2}{\y}{Rust}{Check}
+}
+\draw[Rule] (-2,4.1) -- (12.4,4.1);
+\node[label] at (-.20,1.6) {4 threads};
+\foreach \y/\name in {3.2/CV,1/Test}{
+ \taskbar{0}{2.8}{\y}{Teal}{\name\ source}
+ \taskbar{0}{2.3}{\y-1}{Ink}{\name\ payload}
+ \draw[Slate,dashed] (2.3,\y-1) -- (2.8,\y-1) -- (2.8,\y);
+ \taskbar{2.8}{3.9}{\y}{Rust}{Check}
+}
+\node[anchor=west,text=Slate,align=left] at (5.2,1.6)
+  {The reader checks each split against its history\\
+   after the source and payload checks both pass.};
+\end{tikzpicture}
+\blockend
+\note{Figure 8.}{Schematic warm-cache schedules. Each source check reads
+the original text. Each payload check reads, verifies and widens cached IDs.
+The final check rejects invalid histories and leaked candidates. Widths are illustrative.}
+
+\subsection{How much work can overlap?}
+Let $s_i$, $p_i$ and $v_i$ be the source, payload and validation times for
+split $i$ in isolation. Ignoring contention and thread overhead gives these
+ideal elapsed times for the candidate stage with warm caches.
+\[
+ T_1=\sum_i(s_i+p_i+v_i),\quad
+ T_2=\max_i(s_i+p_i+v_i),\quad
+ T_4=\max_i\bigl(\max(s_i,p_i)+v_i\bigr).
+\]
+The default is one thread. With \code{-input\_threads=3}, only validation
+data get a separate source check. With four or more, both splits can check
+their sources concurrently with decoding. Model selection uses only the
+validation split and needs at most two threads.
+
+\subsection{Keeping the original cache contract}
+Before concurrent decoding, the loader bounds allocations by the cache
+dimensions, exact file size and regular source length. The source digest
+still covers every byte. A stale source or a damaged payload forces a fresh
+parse. Cold runs can parse both files in parallel. Each reader has private
+history marks, adding one array of $n$ item marks for the second split.
+
+The caller joins the readers and reports the first error in split order.
+Only valid splits can publish caches. If a thread cannot start, the caller
+takes over. The binary format stays unchanged.
+
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+make -j2 all perdif_compare
+python3 benchmark/systems.py --candidate-loading --threads 1 4 10 \
+  --reps 6 --json candidates.json
+\end{Verbatim}
+
+\where{\code{cli/input.c}, \code{cli/cache.c}, \code{cli/input\_threads.h} and \code{tests/integration/test\_cache.py}.}
+\newpage
+\section{What does parallel input save?}
+With ten compute workers, increasing the input budget from one thread
+to four cut median input time by \textbf{55.6\%} and wall time by
+\textbf{22.0\%}. The same switch saved 5.7\% of wall time with one compute
+worker, where fitting and scoring still dominate.
+
+\subsection{One executable, three input budgets}
+We repeated the Yahoo workload on pages~15--17 with the hull solver,
+automatic traversal and all five cache files. All modes request a larger
+input buffer and check IDs while widening them. The ratios isolate the
+input budget within this build.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrrr@{}}
+\toprule
+\textbf{Compute} & \multicolumn{3}{c}{\textbf{Input time (ms)}} &
+\multicolumn{3}{c}{\textbf{Wall time (ms)}} &
+\multicolumn{2}{c}{\textbf{Gain, 1 to 4}}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-9}
+\textbf{workers} & \textbf{1} & \textbf{2} & \textbf{4} & \textbf{1} & \textbf{2} &
+\textbf{4} & \textbf{Input} & \textbf{Wall}\\
+\midrule
+1  & 66.9 & 38.2 & 26.3 & 616.6 & 599.4 & 581.2 & $2.54\times$ & $1.06\times$\\
+4  & 67.3 & 45.5 & 27.0 & 233.2 & 217.4 & 193.4 & $2.49\times$ & $1.21\times$\\
+10 & 69.8 & 41.7 & 31.0 & 182.2 & 155.3 & 142.0 & $2.25\times$ & $1.28\times$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 14.}{Column labels 1, 2 and 4 count input threads. Each median
+covers six launches with a warm cache. We rotated the order across 54 launches.
+Speedups use unrounded medians. Timing runs omit profiling and score output.}
+
+\subsection{Elapsed time and work across readers}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{Summed across splits (ms)}} & \textbf{Elapsed (ms)}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-5}
+\textbf{Input threads} & \textbf{Source} & \textbf{Payload} & \textbf{Validation} & \textbf{Candidates}\\
+\midrule
+1 & 31.19 & 26.01 & 6.67 & 63.97\\
+2 & 31.25 & 33.26 & 8.93 & 36.81\\
+4 & 32.82 & 35.66 & 8.78 & 22.32\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 15.}{Separate profiles with ten compute workers. Overlap reduces
+elapsed time even when individual stages take longer. Table~14 excludes these passes.}
+
+\subsection{Do the scores and ranks agree?}
+Three independent cold builds produced byte-identical caches. The benchmark
+compares weights and metrics on every launch. For both solvers and both
+losses, four input threads with auto matched serial text input with push on
+all 7,307,000 full-precision scores and 7,307 ranks per comparison.
+
+\subsection{Outlook  /  Phase VI}
+The learner still starts a fresh test walk. Phase VI will study whether
+training walks can be reused when the history gains one item. The comparison
+should measure extra storage, elapsed time and changes in target ranks.
+
+\where[Reproduction]{See \code{benchmark/README.md} and the candidate results in \code{benchmark/results/}.}
 \end{document}

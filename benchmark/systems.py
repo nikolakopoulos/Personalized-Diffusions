@@ -14,7 +14,9 @@ from pathlib import Path
 import yahoo
 
 MODES = ("candidates", "push", "auto", "pull")
+INPUT_THREADS = {"input-1": 1, "input-2": 2, "input-4": 4}
 PHASES = ("model", "history", "candidates", "fit", "score", "evaluate")
+LOADING_PHASES = PHASES + ("source", "payload", "validation")
 TIMERS = ("input_s", "compute_s", "wall_s")
 
 
@@ -23,8 +25,13 @@ def arguments():
     p.add_argument("--bin-dir", type=Path, default=yahoo.ROOT)
     p.add_argument("--input-dir", type=Path, default=yahoo.ROOT / "data/in/yahoo")
     p.add_argument("--threads", type=int, nargs="+", default=[1, 4, 10],
-                   help="requested worker counts, in order (default 1 4 10)")
-    p.add_argument("--reps", type=int, default=4, help="trials per mode, zero for checks only")
+                   help="requested compute worker counts, in order (default 1 4 10)")
+    p.add_argument("--candidate-loading", action="store_true",
+                   help="compare 1, 2 and 4 input threads with all inputs cached and automatic "
+                        "traversal at each compute worker count")
+    p.add_argument("--reps", type=int, default=4,
+                   help="trials per mode (default 4), zero for checks only. Use multiples of "
+                        "3 for balanced --candidate-loading trials or 4 otherwise")
     p.add_argument("--json", type=Path, help="write checks, profiles, samples and medians")
     args = p.parse_args()
     if min(args.threads) < 1 or len(set(args.threads)) != len(args.threads) or args.reps < 0:
@@ -32,16 +39,24 @@ def arguments():
     return args
 
 
-def read_profile(output):
+def read_profile(output, loaders=None):
     lines = [line for line in output.splitlines() if line.startswith("Profile ")]
     if len(lines) != 1:
         raise ValueError("expected one CLI profile")
     fields = dict(field.split("=", 1) for field in lines[0].split()[1:])
-    if not fields.keys() >= set(PHASES):
+    names = LOADING_PHASES if loaders else PHASES
+    if not fields.keys() >= set(names):
         raise ValueError("incomplete CLI profile")
-    phases = {k: float(fields[k]) for k in PHASES}
+    phases = {k: float(fields[k]) for k in names}
     if not all(math.isfinite(t) and t >= 0 for t in phases.values()):
         raise ValueError("invalid CLI profile")
+    if loaders:
+        splits = min(loaders, 2)
+        # These profiles always use a warm cache for both candidate files.
+        for key, expected in (("split_workers", splits), ("checksum_workers", loaders - splits)):
+            if fields.get(key) != str(expected):
+                raise ValueError(f"expected {key}={expected}, saw {fields.get(key)}")
+            phases[key] = expected
     return phases
 
 
@@ -66,13 +81,18 @@ def check_cache(log, models, inputs, cold):
 
 
 def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=False, scores=False):
+    loaders = INPUT_THREADS.get(mode)
     inputs = mode != "candidates"
-    traversal = mode if inputs else "push"
+    traversal = "auto" if loaders else mode
+    if not inputs:
+        traversal = "push"
     cmd = [binary, f"-input_dir={data}", f"-output_dir={dest}", f"-cache_dir={cache}",
            f"-usr_threads={threads}", "-strategy=dictionary", "-max_walk=3", "-solver=hull",
            f"-traversal={traversal}"]
     if inputs:
         cmd.append("-cache_inputs")
+    if loaders:
+        cmd.append(f"-input_threads={loaders}")
     if profile:
         cmd.append("-profile")
     if scores:
@@ -80,7 +100,7 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
     start = time.perf_counter()
     proc = subprocess.run(cmd, capture_output=True, text=True)
     wall = time.perf_counter() - start
-    if proc.returncode:
+    if proc.returncode or (loaders and "Cannot start input thread" in proc.stderr):
         raise ValueError(f"{mode} failed: {proc.stderr.strip()}")
     load = re.search(r"Input time: ([0-9.]+) sec", proc.stdout)
     compute = re.search(r"with (\d+) worker\(s\) in ([0-9.]+) sec", proc.stdout)
@@ -95,55 +115,82 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
     expected = dict(kernels="batch", strategy="dictionary", solver="hull", loss="rmse",
                     max_walk="3", workers=compute[1], traversal=traversal,
                     diagnostics="0", save_vals=str(int(scores)))
+    if loaders:
+        expected["input_threads"] = str(loaders)
     if not expected.items() <= meta.items() or meta.get("cache_inputs", "0") != str(int(inputs)):
         raise ValueError(f"incorrect CLI configuration for {mode}")
     models = sum(k.startswith("model_") for k in meta)
     check_cache(proc.stderr, models, inputs, cold)
     metrics = read_metrics(proc.stdout, models)
-    for key in ("input_dir", "cache_dir", "test_file", "workers", "traversal", "save_vals",
-                "profile", "cache_inputs"):
+    for key in ("input_dir", "cache_dir", "test_file", "workers", "save_vals", "profile",
+                "input_threads"):
         meta.pop(key, None)
-    times = dict(input_s=float(load[1]), compute_s=float(compute[2]), wall_s=wall)
-    return meta, int(compute[1]), metrics, read_profile(proc.stdout) if profile else times
+    if not loaders:
+        meta.pop("traversal")
+        meta.pop("cache_inputs", None)
+    if profile:
+        times = read_profile(proc.stdout, loaders)
+    else:
+        times = dict(input_s=float(load[1]), compute_s=float(compute[2]), wall_s=wall)
+    return meta, workers, metrics, times
 
 
 def compare(reference, dest, meta, scores):
     checks = yahoo.compare(reference, dest, meta, validation=False, scores=scores, atol=0.0)
     if not all(c["passed"] for c in checks.values()):
-        raise ValueError(f"outputs differ from the candidate-only push run: {checks}")
+        raise ValueError(f"outputs differ from the baseline: {checks}")
     return checks
 
 
+def cache_digests(cache):
+    return {str(p.relative_to(cache)): yahoo.digest(p) for p in cache.rglob("*") if p.is_file()}
+
+
 def run(args, binary, folder):
-    cache, prime, reference = folder / "cache", folder / "prime", folder / "reference"
+    modes = tuple(INPUT_THREADS) if args.candidate_loading else MODES
+    cache, reference = folder / "cache", folder / "reference"
     first = args.threads[0]
-    config, workers, metrics, cold = launch(binary, args.input_dir, cache, prime, first, "push",
-                                             cold=True)
-    cold.update(requested_workers=first, workers=workers)
+    prime = modes[0] if args.candidate_loading else "push"
+    config, workers, metrics, times = launch(binary, args.input_dir, cache, folder / prime,
+                                             first, prime, cold=True)
+    cold = {prime: dict(requested_workers=first, workers=workers, **times)}
     cache_bytes = sum(f.stat().st_size for f in cache.rglob("*") if f.is_file())
+    if args.candidate_loading:
+        # Check each parallel build against the serial cache. All warm
+        # launches read the serial files, independent of the chosen mode.
+        hashes = cache_digests(cache)
+        for mode in modes[1:]:
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                meta, actual, means, times = launch(binary, args.input_dir, Path(tmp),
+                                                     folder / mode, first, mode, cold=True)
+                if (meta != config or actual != workers or means != metrics or
+                        cache_digests(Path(tmp)) != hashes):
+                    raise ValueError(f"cold run or cache contents changed for {mode}")
+                cold[mode] = dict(requested_workers=first, workers=actual, **times)
     scaling = {}
     for threads in args.threads:
         profiles, checks, samples, medians = {}, {}, [], {}
         print(f"Checking {threads} requested worker(s)", flush=True)
-        for mode in MODES:
-            baseline = threads == first and mode == "candidates"
+        for mode in modes:
+            baseline = threads == first and mode == modes[0]
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 dest = reference if baseline else Path(tmp)
                 meta, actual, means, profiles[mode] = launch(
                     binary, args.input_dir, cache, dest, threads, mode, profile=True,
                     scores=threads == first)
-                if mode == "candidates" and threads != first:
+                if mode == modes[0] and threads != first:
                     workers = actual
                 if meta != config or actual != workers or means != metrics:
                     raise ValueError(f"configuration or metrics changed for {mode}")
                 if baseline:
-                    cold["checks"] = compare(reference, prime, config, scores=False)
+                    for name, result in cold.items():
+                        result["checks"] = compare(reference, folder / name, config, scores=False)
                 else:
                     checks[mode] = compare(reference, dest, config, scores=threads == first)
 
         for trial in range(args.reps):
-            offset = trial % len(MODES)
-            for mode in MODES[offset:] + MODES[:offset]:
+            offset = trial % len(modes)
+            for mode in modes[offset:] + modes[:offset]:
                 with tempfile.TemporaryDirectory(dir=folder) as tmp:
                     meta, actual, means, times = launch(binary, args.input_dir, cache, Path(tmp),
                                                         threads, mode)
@@ -155,7 +202,7 @@ def run(args, binary, folder):
         if samples:
             print(f"Using {workers} worker(s)")
             print("mode           input_s   compute_s      wall_s")
-            for mode in MODES:
+            for mode in modes:
                 m = medians[mode] = {
                     k: statistics.median(s[k] for s in samples if s["mode"] == mode)
                     for k in TIMERS
@@ -163,8 +210,12 @@ def run(args, binary, folder):
                 print(f"{mode:12} {m['input_s']:9.6f} {m['compute_s']:11.6f} {m['wall_s']:11.6f}")
         scaling[str(threads)] = dict(workers=workers, profiles=profiles, checks=checks,
                                      samples=samples, medians=medians)
-    return dict(metadata=config, metrics=metrics, cache_bytes=cache_bytes, cold=cold,
-                scaling=scaling)
+    report = dict(metadata=config, metrics=metrics, cache_bytes=cache_bytes, scaling=scaling)
+    if args.candidate_loading:
+        report.update(input_threads=INPUT_THREADS, cache_sha256=hashes, cold=cold)
+    else:
+        report["cold"] = cold["push"]
+    return report
 
 
 def main():

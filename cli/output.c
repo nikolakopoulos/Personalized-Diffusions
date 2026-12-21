@@ -185,6 +185,8 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
     fprintf(f, "max_walk\t%zu\ntop_n\t%d\nworkers\t%zu\nsave_vals\t%d\n", o->k, TOP_N, workers,
             o->save_scores);
     write_text(f, "kernels", o->reference ? "reference" : "batch");
+    if (o->input_threads)
+        fprintf(f, "input_threads\t%zu\n", o->input_threads);
     if (o->cache_dir)
         write_text(f, "cache_dir", o->cache_dir);
     if (o->cache_inputs)

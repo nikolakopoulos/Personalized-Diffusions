@@ -100,7 +100,8 @@ class CandidateCache(CacheFixture):
     def test_warm_read_checks_new_histories(self):
         self.command("before")
         (self.data / "R.csr").write_text("4 1\n4 1\n")
-        self.assertIn("invalid candidate", self.command("leak", success=False))
+        for flags in ((), ("-input_threads=4",)):
+            self.assertIn("invalid candidate", self.command("leak", success=False, extra=flags))
 
     def test_model_dimensions_change(self):
         self.command("initial")
@@ -110,14 +111,21 @@ class CandidateCache(CacheFixture):
         self.assertEqual(self.command("repeat").count("Candidate cache hit:"), 2)
 
     def test_concurrent_commands(self):
-        names = ["run" + str(i) for i in range(4)]
+        def launch(i):
+            # Mix serial and parallel learners with selection sharing CV.csr.
+            program = "mselect" if i % 2 else "learn"
+            self.command(f"run{i}", program, extra=(f"-input_threads={i + 1}",))
+            return program
+
         with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(self.command, names))
-        self.assertEqual(self.command("warm").count("Candidate cache hit:"), 2)
+            programs = list(pool.map(launch, range(4)))
+        for program, count in (("learn", 2), ("mselect", 1)):
+            log = self.command(program, program)
+            self.assertEqual(log.count("Candidate cache hit:"), count)
         self.assertEqual(sorted(p.name for p in self.cache.iterdir()),
                          ["CV.csr.pdc", "TestSet.csr.pdc"])
-        for name in names:
-            self.assertEqual(self.results(name), self.results("warm"))
+        for i, program in enumerate(programs):
+            self.assertEqual(self.results(f"run{i}"), self.results(program))
 
     def test_invalid_directory(self):
         self.command("empty", cached=False, success=False, extra=("-cache_dir=",))
@@ -125,6 +133,124 @@ class CandidateCache(CacheFixture):
         self.cache.write_text("untouched")
         self.command("blocked", success=False)
         self.assertEqual(self.cache.read_text(), "untouched")
+
+
+class ParallelCandidates(CacheFixture):
+    def setUp(self):
+        super().setUp()
+        self.held_out = self.data / "TestSet.csr"
+
+    def test_invalid_input_budget(self):
+        for value in ("0", "-1", "2x", "2147483647"):
+            with self.subTest(value=value):
+                self.command("bad", cached=False, success=False, extra=(f"-input_threads={value}",))
+
+    def check_log(self, log, cv, test):
+        lines = [line for line in log.splitlines() if line.startswith("Candidate cache ")]
+        self.assertEqual(lines, [f"Candidate cache {cv}: {self.cv}",
+                                 f"Candidate cache {test}: {self.held_out}"])
+
+    def test_input_budgets_and_cache_interoperability(self):
+        # Unequal candidate counts expose accidental sharing between splits.
+        self.held_out.write_text(self.held_out.read_text() + "\n1 5 2 2")
+        self.command("serial", cached=False)
+        self.assertNotIn("input_threads", (self.root / "serial/learn.tsv").read_text())
+        self.command("text", cached=False, extra=("-input_threads=4",))
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(self.results("text"), self.results("serial"))
+        # Build with both split readers, then reuse those files with every budget.
+        cold = self.command("cold", extra=("-input_threads=4", "-cache_inputs"))
+        self.check_log(cold, "wrote", "wrote")
+        self.assertEqual(self.results("cold"), self.results("serial"))
+        for n in (1, 2, 3, 4, 64):
+            with self.subTest(threads=n):
+                name = f"budget-{n}"
+                log = self.command(name, extra=(f"-input_threads={n}", "-cache_inputs"))
+                self.check_log(log, "hit", "hit")
+                meta = (self.root / name / "learn.tsv").read_text()
+                self.assertIn(f"input_threads\t{n}\n", meta)
+                self.assertIn("workers\t1\n", meta)
+                self.assertEqual(self.results(name), self.results("serial"))
+        self.command("select-text", "mselect", cached=False)
+        log = self.command("select", "mselect", extra=("-input_threads=2",))
+        self.assertIn(f"Candidate cache hit: {self.cv}", log)
+        self.assertIn("input_threads\t2\n", (self.root / "select/mselect.tsv").read_text())
+        self.assertEqual(self.results("select"), self.results("select-text"))
+
+    def test_concurrent_input_errors_are_reported_in_split_order(self):
+        self.command("prime")
+        # Both sources are now invalid. A parallel read must join both
+        # workers and report the same CV diagnostic as a serial read.
+        self.cv.write_text("1 2 2 5\n1 -1 2 1")
+        self.held_out.write_text("1 3 2 6\n1 4 2 6")
+        for n in (1, 2, 4):
+            with self.subTest(threads=n):
+                log = self.command("invalid", success=False, extra=(f"-input_threads={n}",))
+                self.assertEqual(log.strip(), f"{self.cv}:2: expected a positive one-based index")
+
+    def test_independent_cache_recovery(self):
+        self.command("initial")
+        flags = ("-input_threads=4",)
+        original = self.entry.read_bytes()
+        # Both an early ID failure and a bad trailer must join the source check.
+        for label, corrupt in (
+            ("out-of-range", original[:40] + b"\xff" * 4 + original[44:]),
+            ("checksum", original[:-1] + bytes([original[-1] ^ 1])),
+        ):
+            with self.subTest(damage=label):
+                self.entry.write_bytes(corrupt)
+                log = self.command(label, extra=flags)
+                self.check_log(log, "wrote", "hit")
+                self.assertEqual(self.entry.read_bytes(), original)
+                self.assertEqual(self.results(label), self.results("initial"))
+
+        # Now the binary payload is intact but its source has changed.
+        stat = self.held_out.stat()
+        self.held_out.write_text(self.held_out.read_text().replace("1 3", "1 6", 1))
+        os.utime(self.held_out, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        log = self.command("refresh", extra=flags)
+        self.check_log(log, "hit", "wrote")
+        self.command("expected", cached=False)
+        self.assertNotEqual(self.results("refresh"), self.results("initial"))
+        self.assertEqual(self.results("refresh"), self.results("expected"))
+
+    def test_invalid_split_cannot_use_or_replace_warm_entries(self):
+        flags = ("-input_threads=4", "-cache_inputs")
+
+        def entries():
+            # Only models live in subdirectories and can be published independently.
+            return {p.name: p.read_bytes() for p in self.cache.iterdir() if p.is_file()}
+
+        original = self.held_out.read_bytes()
+        self.held_out.write_bytes(original + b"\n1 3 2 1")
+        self.assertIn("invalid candidate", self.command("cold", extra=flags, success=False))
+        self.assertEqual(entries(), {})
+        self.held_out.write_bytes(original)
+        self.command("initial", extra=flags)
+        saved = entries()
+        self.assertEqual(len(saved), 4)
+        # Force a rebuild of every split file. Even the valid split must wait.
+        for name in ("R.csr", "R_full.csr", "CV.csr", "TestSet.csr"):
+            path = self.data / name
+            path.write_bytes(b" " + path.read_bytes())
+        for path, content, error in (
+            (self.cv, "1 2 2 5\n1 4\n", "expected one candidate"),
+            (self.held_out, "1 3 2 6\n1 4 2 6", "invalid candidate"),
+            (self.data / "R_full.csr", "1 1\n", "user count differs"),
+            (self.data / "R_full.csr", "1 1 3 1\n4 1 5 1\n", "invalid candidate"),
+        ):
+            with self.subTest(path=path, error=error):
+                original = path.read_bytes()
+                path.write_text(content)
+                self.assertIn(error, self.command("bad", extra=flags, success=False))
+                self.assertEqual(entries(), saved)
+                path.write_bytes(original)
+        self.held_out.unlink()
+        self.assertIn(str(self.held_out), self.command("missing", extra=flags, success=False))
+        self.assertEqual(entries(), saved)
+        # Selection reads CV only, even with more workers than input tasks.
+        log = self.command("selection", "mselect", extra=flags)
+        self.assertIn(f"Candidate cache wrote: {self.cv}", log)
 
 
 class MatrixCache(CacheFixture):
