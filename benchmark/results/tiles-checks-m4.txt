@@ -1,0 +1,36 @@
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+applied=7307 history=0 tie=0 tiles=120 walks=953 fresh_s=0.547644999 reuse_s=0.359873998
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+applied=7301 history=0 tie=6 tiles=120 walks=953 fresh_s=0.575141999 reuse_s=0.387856998
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=projected strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+applied=7307 history=0 tie=0 tiles=120 walks=953 fresh_s=1.877133002 reuse_s=1.687978999
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=projected strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+applied=7301 history=0 tie=6 tiles=120 walks=953 fresh_s=0.729797001 reuse_s=0.544002996
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=1
+applied=7080 history=0 tie=227 tiles=120 walks=953 fresh_s=0.122444998 reuse_s=0.104055997
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=5.2041704279304213e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=10
+applied=7307 history=0 tie=0 tiles=120 walks=953 fresh_s=1.976832000 reuse_s=1.249922995
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=1.0408340855860843e-17 ranks=7307 changed_ranks=0

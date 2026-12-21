@@ -13,9 +13,9 @@ BLAS_LIBS ?= -lopenblas
 endif
 LDLIBS += $(BLAS_LIBS) -lm -pthread
 
-LIB = obj/src/sparse/model.o obj/src/diffusion/walk.o obj/src/diffusion/batch.o \
+LIB = obj/src/sparse/model.o obj/src/diffusion/walk.o obj/src/diffusion/batch.o obj/src/diffusion/tile.o \
       obj/src/optimization/fit.o obj/src/optimization/projection.o obj/src/optimization/hull.o
-CLI = obj/cli/args.o obj/cli/cache.o obj/cli/input.o obj/cli/output.o obj/cli/run.o
+CLI = obj/cli/args.o obj/cli/cache.o obj/cli/input.o obj/cli/output.o obj/cli/run.o obj/cli/tiles.o
 PROGRAMS = perdif_learn perdif_mselect
 .PHONY: all clean test test-yahoo example benchmark
 all: $(PROGRAMS)

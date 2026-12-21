@@ -1,26 +1,9 @@
 /* Shared sparse traversals for independent PerDif queries. */
-#include "internal/model.h"
-#include "optimization/fit.h"
+#include "diffusion/internal.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-enum { WIDTH = 8 };
-
-struct perdif_workspace {
-    size_t nodes, k;
-    double *state;
-    // Lazy storage for one block of training walks and one reusable optimizer.
-    double *walks;
-    // Additional training landings on the test candidates, only for paired calls.
-    double *heldout;
-    size_t heldout_rows;
-    size_t rows;
-    perdif_strategy strategy;
-    perdif_loss loss;
-    pd_fit_workspace *fit;
-};
 
 perdif_status perdif_workspace_create(perdif_workspace **out, size_t n, size_t k) {
     if (!out)
@@ -133,8 +116,18 @@ static void push(const perdif_model *m, const double *restrict x, double *restri
             y[WIDTH * i + l] += x[WIDTH * i + l] * m->stay[i];
 }
 
+void pd_advance_block(const perdif_model *m, size_t width, const double *x, double *y) {
+    if (width == 1)
+        pd_advance(m, x, y);
+    else if (use_pull(m->incoming, x))
+        pull(m, x, y);
+    else
+        push(m, x, y);
+}
+
 typedef struct {
     const perdif_query *test;
+    const perdif_walk_tile *tile;
     perdif_reuse_status status[WIDTH];
 } paired_block;
 
@@ -219,12 +212,7 @@ static perdif_status block(const perdif_model *m, perdif_workspace *w,
         memset(out, 0, count * cols * sizeof(double));
     for (size_t t = 0; t <= last; ++t) {
         if (t) {
-            if (width == 1)
-                pd_advance(m, x, y);
-            else if (use_pull(m->incoming, x))
-                pull(m, x, y);
-            else
-                push(m, x, y);
+            pd_advance_block(m, width, x, y);
             double *swap = x;
             x = y;
             y = swap;
@@ -321,10 +309,23 @@ static int ambiguous(perdif_items candidates, const double *scores) {
     return 0;
 }
 
-static perdif_status score_pair(const perdif_model *m, perdif_workspace *w,
-                                const perdif_query *train, paired_block *pair, size_t n,
-                                const double *theta, double *scores) {
-    size_t steps = w->k + 1, r = pair->test->candidates.count;
+// Phase VI computes the correction within a block. A prepared tile instead
+// supplies the same single-item responses to any number of independent blocks.
+static perdif_status corrections(const perdif_model *m, perdif_workspace *w,
+                                 const perdif_query *train, paired_block *pair, size_t n,
+                                 const double *theta, double *scores) {
+    if (pair->tile) {
+        for (size_t l = 0; l < n; ++l) {
+            if (pair->status[l] == PERDIF_REUSE_HISTORY)
+                continue; // Handle alongside any tie replays after combining the walks.
+            perdif_items c = pair->test[l].candidates;
+            perdif_status status = pd_tile_score(pair->tile, train[l].candidates.ids[0], c,
+                                                theta + l * (w->k + 1), scores + l * c.count);
+            if (status != PERDIF_OK)
+                return status;
+        }
+        return PERDIF_OK;
+    }
     perdif_query queries[WIDTH];
     block_kind kind = SHARED_SEED;
     for (size_t l = 0; l < n; ++l) {
@@ -335,13 +336,23 @@ static perdif_status score_pair(const perdif_model *m, perdif_workspace *w,
             train[l].candidates.ids[0] != train[0].candidates.ids[0])
             kind = ORDINARY;
     }
-    perdif_status status = block(m, w, queries, n, kind, theta, scores, NULL);
+    return block(m, w, queries, n, kind, theta, scores, NULL);
+}
+
+static perdif_status score_pair(const perdif_model *m, perdif_workspace *w,
+                                const perdif_query *train, paired_block *pair, size_t n,
+                                const double *theta, double *scores) {
+    size_t steps = w->k + 1, r = pair->test->candidates.count;
+    perdif_status status = corrections(m, w, train, pair, n, theta, scores);
     if (status != PERDIF_OK)
         return status;
     int replay = 0;
     for (size_t l = 0; l < n; ++l) {
-        if (pair->status[l] != PERDIF_REUSE_APPLIED)
+        if (pair->status[l] == PERDIF_REUSE_HISTORY) {
+            if (pair->tile)
+                replay = 1;
             continue;
+        }
         // Uniform mass on S union {v} = (|S| p_S + e_v) / (|S| + 1).
         double count = train[l].history.count, scale = 1.0 / (count + 1.0);
         double *row = scores + l * r;
@@ -355,7 +366,7 @@ static perdif_status score_pair(const perdif_model *m, perdif_workspace *w,
             for (size_t i = 0; i < r; ++i)
                 row[i] += weight * base[i];
         }
-        if (ambiguous(queries[l].candidates, row)) {
+        if (ambiguous(pair->test[l].candidates, row)) {
             pair->status[l] = PERDIF_REUSE_TIE;
             replay = 1;
         }
@@ -366,7 +377,7 @@ static perdif_status score_pair(const perdif_model *m, perdif_workspace *w,
         status = block(m, w, pair->test, n, ORDINARY, theta, w->heldout, NULL);
         if (status == PERDIF_OK)
             for (size_t l = 0; l < n; ++l)
-                if (pair->status[l] == PERDIF_REUSE_TIE)
+                if (pair->status[l] != PERDIF_REUSE_APPLIED)
                     memcpy(scores + l * r, w->heldout + l * r, r * sizeof(*scores));
     }
     return status;
@@ -392,7 +403,8 @@ static perdif_status fit_batch(
     const perdif_model *m, perdif_workspace *w, const perdif_query *q, size_t count,
     perdif_strategy strategy, perdif_loss loss, double *theta, double *mu,
     perdif_solver solver, perdif_projection projection, perdif_diagnostics *diagnostics,
-    perdif_solver_info *info, const perdif_query *test, double *scores, perdif_reuse_status *reuse) {
+    perdif_solver_info *info, const perdif_query *test, double *scores, perdif_reuse_status *reuse,
+    const perdif_walk_tile *tile) {
     if (!valid_batch(m, w, q, count) || !theta ||
         (unsigned)solver > PERDIF_SOLVER_HULL ||
         (solver == PERDIF_SOLVER_HULL && strategy != PERDIF_DICTIONARY &&
@@ -412,7 +424,7 @@ static perdif_status fit_batch(
     size_t steps = w->k + 1;
     for (size_t i = 0; i < count; i += WIDTH) {
         size_t n = count - i < WIDTH ? count - i : WIDTH;
-        paired_block pair = {.test = test ? test + i : NULL};
+        paired_block pair = {.test = test ? test + i : NULL, .tile = tile};
         status = block(m, w, q + i, n, FITTING, NULL, w->walks, test ? &pair : NULL);
         if (status != PERDIF_OK)
             return status;
@@ -451,7 +463,7 @@ perdif_status perdif_fit_batch_with_solver(
     perdif_solver solver, perdif_projection projection, perdif_diagnostics *diagnostics,
     perdif_solver_info *info) {
     return fit_batch(m, w, q, count, strategy, loss, theta, mu, solver, projection,
-                     diagnostics, info, NULL, NULL, NULL);
+                     diagnostics, info, NULL, NULL, NULL, NULL);
 }
 
 perdif_status perdif_fit_score_batch(
@@ -462,5 +474,16 @@ perdif_status perdif_fit_score_batch(
     if (!test || !scores)
         return PERDIF_INVALID_ARGUMENT;
     return fit_batch(m, w, train, count, strategy, loss, theta, mu, solver, projection,
-                     diagnostics, info, test, scores, reuse);
+                     diagnostics, info, test, scores, reuse, NULL);
+}
+
+perdif_status perdif_fit_score_tiled(
+    const perdif_walk_tile *tile, perdif_workspace *w, const perdif_query *train,
+    const perdif_query *test, size_t count, perdif_strategy strategy, perdif_loss loss,
+    double *theta, double *mu, double *scores, perdif_solver solver, perdif_projection projection,
+    perdif_diagnostics *diagnostics, perdif_solver_info *info, perdif_reuse_status *reuse) {
+    if (!tile || !w || tile->k != w->k || !test || !scores)
+        return PERDIF_INVALID_ARGUMENT;
+    return fit_batch(tile->model, w, train, count, strategy, loss, theta, mu, solver, projection,
+                     diagnostics, info, test, scores, reuse, tile);
 }

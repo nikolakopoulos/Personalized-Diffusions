@@ -56,7 +56,7 @@ Use `#include <perdif/perdif.h>`. All C indices are **zero-based**. The [command
 | `perdif_evaluate` | Candidate scores with the target first, cutoff | One `perdif_metrics` with the contributions for this user |
 | `perdif_model_free` | A model or `NULL` | Releases all storage owned by the model |
 
-Keep a model alive until every call using it has returned. The library holds no references to the input arrays after construction. Parallel callers may use the same model with their own output buffers. Each scalar call allocates its own scratch space. Check returned status values before using outputs. `perdif_strerror` returns a static diagnostic string. Error paths return control to the caller without writing files or terminating the host process.
+Keep a model alive until all calls using it have returned and all its tiles have been freed. The library holds no references to the input arrays after construction. Parallel callers may use the same model with their own output buffers. Each scalar call allocates its own scratch space. Check returned status values before using outputs. `perdif_strerror` returns a static diagnostic string. Error paths return control to the caller without writing files or terminating the host process.
 
 Use distinct item IDs for a nonempty history. For fitting, none of the candidates can have appeared in that history. For scoring, theta must contain finite nonnegative entries with a sum within `1e-8` of one. Filter seen IDs before sorting the unseen scores. To compute a held-out metric, gather scores in candidate order before calling `perdif_evaluate`.
 
@@ -89,7 +89,7 @@ Keep the same user order in `train` and `test`. Reuse the workspace for further 
 
 ### Fit and score paired queries
 
-Version 1.5 adds `perdif_fit_score_batch`. Use `find_package(PerDif 1.5 CONFIG REQUIRED)` when linking against the installed library. For the same model and user order, the following call replaces the two batch calls above. Use a live workspace and allocate `n` records for `reuse`, or pass `NULL` to omit them.
+Version 1.5 adds `perdif_fit_score_batch`. Use `find_package(PerDif 1.5 CONFIG REQUIRED)` when linking against the installed library. For the same model and user order, the following call replaces the two batch calls above. Use a live workspace and allocate `n` records of type `perdif_reuse_status` for `reuse`, or pass `NULL` to omit them.
 
 ```c
 status = perdif_fit_score_batch(model, work, train, test, n,
@@ -106,7 +106,28 @@ The fitting inputs, outputs and optional diagnostic records follow `perdif_fit_b
 | `PERDIF_REUSE_HISTORY` | The history is valid but differs from that update. The scorer starts from the complete test history. |
 | `PERDIF_REUSE_TIE` | A distinct candidate is within `2e-12` of the target. The scorer returns fresh scores for the row. |
 
-An invalid history still fails the call. The [derivation](method.md#10-reuse-training-walks) explains the roundoff safeguard. The paired workspace allocates an extra *8 × (K + 1) × s* doubles on demand. It retains capacity for the current test width and never reuses probabilities across calls. Query order is preserved. Grouping users with the same validation target in blocks of eight lets the library diffuse that item just once per eligible block. The CLI does this automatically.
+An invalid history still fails the call. The [derivation](method.md#10-reuse-training-walks) explains the roundoff safeguard. The paired workspace allocates an extra *8 × (K + 1) × s* doubles on demand. It retains capacity for the current test width and never reuses probabilities across calls. Query order is preserved. Grouping users with the same validation target in blocks of eight lets the library diffuse that item just once per eligible block. The CLI does this automatically with `-reuse_walks`.
+
+### Share a tile across calls
+
+Version 1.6 adds `perdif_walk_tile_create` and `perdif_fit_score_tiled`. A tile contains the responses of one immutable model to a set of validation targets. Choose a nonempty list of distinct node IDs. Each eligible user in the calls below must have their validation target in that list. The test target can be any node. Incompatible histories take the ordinary scoring path even if their validation target is absent from the tile.
+
+```c
+perdif_walk_tile *tile = NULL;
+perdif_items seeds = {validation_ids, distinct_count};
+status = perdif_walk_tile_create(&tile, model, work, seeds);
+if (status == PERDIF_OK)
+    status = perdif_fit_score_tiled(tile, work, train, test, n,
+                                    PERDIF_DICTIONARY, PERDIF_RMSE, theta, NULL,
+                                    scores, PERDIF_SOLVER_PROJECTED,
+                                    PERDIF_PROJECTION_AUTO, NULL, NULL, reuse);
+/* Additional batches can use the same tile here. */
+perdif_walk_tile_free(tile);
+```
+
+The tile copies the IDs. Keep the model alive until the last tile is freed. The creation workspace can be reused or freed immediately. Other workspaces must match its node count and *K* ≥ 1. Concurrent callers can share a tile with private workspaces and output buffers. Wait until all callers finish before freeing the tile.
+
+Each of the *b* seeds costs *K × n_nodes* doubles plus one ID. Step zero is implicit. Split large sets into disjoint tiles and free each after its last use to bound memory. The API accepts any positive tile width up to the node count. The [CLI scheduler](../DATA.md#share-item-walks-across-batches) performs grouping and restores output order automatically.
 
 ### Choose a traversal
 

@@ -76,6 +76,19 @@ By default, `perdif_learn` starts a separate walk on `R_full.csr`. Add `-reuse_w
 
 The command groups users by validation target for computation and writes all outputs in the original order. It records `reuse_walks=1` in `learn.tsv` when enabled. Roundoff can affect the last digits of scores. To reproduce the original arithmetic, omit the flag.
 
+### Share item walks across batches
+
+Use `-reuse_tiles=N` to compute each distinct eligible validation item's walk once per model. This uses the same history check, tie safeguard and output order as `-reuse_walks`. Choose one flag per run. The default remains fresh scoring.
+
+```sh
+./perdif_learn -strategy=dictionary -max_walk=3 -solver=hull -reuse_tiles=8 \
+  -usr_threads=4 -traversal=auto -profile -output_dir=data/out/tiles
+```
+
+The positive integer `N` limits the number of distinct items in one tile. A tile holds up to `N × K × n_items` doubles in addition to the paired workspace. Eight items at three steps on Yahoo take 621 KiB. The learner may choose smaller tiles to keep workers busy. Users with a popular target can share a read-only tile across workers. Choose a smaller limit if the catalog or walk length makes storage expensive. See the [scheduling algorithm](docs/method.md#11-share-item-walks-across-batches) and the [measurements](benchmark/README.md#cross-batch-walk-reuse).
+
+The learner records `reuse_walks=1` and `reuse_tiles=N` in `learn.tsv` for this mode. Both reuse options require batched learning. They work with either solver.
+
 ### Validation and test candidates
 
 Each pair is a **user ID followed by an item ID**. Every row lists all users in ascending order. The first row contains one target per user. Each subsequent row supplies one negative per user. Include at least one negative and never reuse the target as a negative. Keep candidates outside the corresponding history (`R.csr` for validation, `R_full.csr` for testing).
@@ -113,7 +126,9 @@ Use `-profile` with either command to print timing details on standard output. P
 | `split_workers`, `checksum_workers` | Split readers including the caller, and auxiliary source checks actually launched. These are counts. |
 | `fit`, `score`, `evaluate` | Summed worker seconds for training walks and optimization, scoring, and ranking including any score copies. For model selection `fit` is zero and `score` covers validation walks. |
 
-With `-reuse_walks`, `fit` includes combined fitting and scoring and `score` is zero. The additional `Reuse` line counts user–model pairs. `applied` counts scores returned by reuse, `history` counts incompatible updates scored from scratch and `tie` counts possible target ties scored again using the full history. The three counts sum to the number of users times the number of models.
+With either walk reuse option, `fit` includes combined fitting and scoring and `score` is zero. The additional `Reuse` line counts user–model pairs. `applied` counts scores returned by reuse, `history` counts incompatible updates scored from scratch and `tie` counts possible target ties scored again using the full history. The three counts sum to the number of users times the number of models.
+
+With `-reuse_tiles=N`, `fit` also includes tile preparation and waiting for shared tiles. The `Tiles` line gives the total tiles built (`count`), number of single-item trajectories computed (`walks`) and maximum response bytes in a single tile (`peak_bytes`). The first two sum across models. A tile shared by several workers counts once. Users with incompatible histories require no tile. The memory field excludes the model, user ordering, workspaces, IDs and other live tiles.
 
 Use the ordinary input and compute time lines for elapsed times. Summing the per-worker measurements can double-count concurrent work.
 

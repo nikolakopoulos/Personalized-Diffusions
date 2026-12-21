@@ -49,6 +49,9 @@ static void usage(bool selection) {
              "  -reuse_walks      Reuse training walks when test history adds only the\n"
              "                    validation target (batch only). With -profile, fit\n"
              "                    includes scoring and score is zero.\n"
+             "  -reuse_tiles=N    Share walks across batches for up to N distinct\n"
+             "                    validation targets per worker at a time (batch only).\n"
+             "                    Set N >= 1 and omit -reuse_walks.\n"
              "  -diagnostics      Write per-user fit diagnostics (batch only)\n"
              "  -save_vals        Write test scores for each user and candidate");
 }
@@ -91,6 +94,7 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"solver", required_argument, NULL, 'S'},
                                             {"projection", required_argument, NULL, 'p'},
                                             {"reuse_walks", no_argument, NULL, 'R'},
+                                            {"reuse_tiles", required_argument, NULL, 'A'},
                                             {"diagnostics", no_argument, NULL, 'D'},
                                             {"save_vals", no_argument, NULL, 'v'},
                                             {"target_metric", required_argument, NULL, 't'},
@@ -111,7 +115,7 @@ options_t parse_options(int argc, char **argv, bool selection) {
     int opt;
     while ((opt = getopt_long_only(argc, argv, "h", options, NULL)) != -1) {
         if (selection && (opt == 'b' || opt == 's' || opt == 'S' || opt == 'p' ||
-                          opt == 'D' || opt == 'R'))
+                          opt == 'D' || opt == 'R' || opt == 'A'))
             fail("Fitting options only apply to perdif_learn");
         switch (opt) {
         case 'k':
@@ -161,6 +165,9 @@ options_t parse_options(int argc, char **argv, bool selection) {
             break;
         case 'R':
             args.reuse_walks = true;
+            break;
+        case 'A':
+            args.reuse_tiles = positive_int("reuse_tiles", optarg);
             break;
         case 'v':
             args.save_scores = true;
@@ -225,8 +232,14 @@ options_t parse_options(int argc, char **argv, bool selection) {
         fail("-cache_inputs requires -cache_dir");
     if (args.reference && args.traversal_name)
         fail("-traversal is incompatible with -reference");
+    if (args.reuse_tiles) {
+        if (args.reuse_walks)
+            fail("Choose either -reuse_tiles=N or -reuse_walks");
+        args.reuse_walks = true;
+    }
     if (args.reference && args.reuse_walks)
-        fail("-reuse_walks is incompatible with -reference");
+        fail("%s is incompatible with -reference",
+             args.reuse_tiles ? "-reuse_tiles" : "-reuse_walks");
     if (args.reference && (args.solver_name || args.projection_name || args.diagnostics))
         fail("-solver, -projection and -diagnostics are incompatible with -reference");
     if (args.solver == PERDIF_SOLVER_HULL && args.strategy != PERDIF_DICTIONARY &&

@@ -25,6 +25,7 @@ typedef struct {
     perdif_traversal traversal;
     size_t k, user_threads, total_threads;
     size_t input_threads; // Zero when omitted. One caller loads inputs by default.
+    size_t reuse_tiles; // Maximum distinct validation targets per tile, or zero to disable.
     bool selection, save_scores, reference, diagnostics, reuse_walks;
     bool cache_inputs, profile;
 } options_t;
