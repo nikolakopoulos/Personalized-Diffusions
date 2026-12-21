@@ -4,7 +4,7 @@
  *
  * Inputs are borrowed for the duration of a call. The caller supplies disjoint
  * output buffers of the sizes specified below. On error, discard their contents.
- * Models are immutable and may be shared by threads until the last call returns.
+ * Models are immutable and may be shared. Keep them alive through all calls and tiles.
  * No library function performs file I/O, prints diagnostics or exits the process.
  */
 #ifndef PERDIF_PERDIF_H
@@ -263,6 +263,34 @@ typedef enum {
  */
 PERDIF_API perdif_status perdif_fit_score_batch(
     const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *train, const perdif_query *test, size_t count,
+    perdif_strategy strategy, perdif_loss loss, double *theta, double *mu,
+    double *scores, perdif_solver solver, perdif_projection projection,
+    perdif_diagnostics *diagnostics, perdif_solver_info *info, perdif_reuse_status *reuse);
+
+/** Immutable responses to single-item seeds, for use across batches. */
+typedef struct perdif_walk_tile perdif_walk_tile;
+
+/**
+ * Prepare steps 1 through K for distinct, nonempty item IDs. K >= 1.
+ * The tile stores items.count × K × n_nodes doubles and copies the IDs.
+ * It borrows the immutable model until freed. The workspace is scratch
+ * only and may be reused immediately. On failure *out is NULL.
+ */
+PERDIF_API perdif_status perdif_walk_tile_create(
+    perdif_walk_tile **out, const perdif_model *model, perdif_workspace *workspace,
+    perdif_items items);
+PERDIF_API void perdif_walk_tile_free(perdif_walk_tile *tile); /**< NULL is safe. */
+
+/**
+ * Like perdif_fit_score_batch, using the tile's model. The workspace must
+ * match the node count and K used at creation. Each eligible validation
+ * target must appear in the tile. Incompatible histories use fresh scoring
+ * and do not require an entry. Share a tile across concurrent calls with
+ * separate workspaces and outputs. Free it after all calls finish.
+ */
+PERDIF_API perdif_status perdif_fit_score_tiled(
+    const perdif_walk_tile *tile, perdif_workspace *workspace,
     const perdif_query *train, const perdif_query *test, size_t count,
     perdif_strategy strategy, perdif_loss loss, double *theta, double *mu,
     double *scores, perdif_solver solver, perdif_projection projection,

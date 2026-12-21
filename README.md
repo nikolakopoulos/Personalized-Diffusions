@@ -85,6 +85,7 @@ The commands process up to eight users together. Each worker reuses its walk buf
 - Use `-input_threads=4` to [load and check candidates concurrently](DATA.md#load-candidates-in-parallel) in the learner, or `-input_threads=2` for model selection. The default is serial loading.
 - Try `-traversal=auto` for walks that reach most items after a few steps. It builds one [incoming index](docs/library.md#choose-a-traversal) per model and chooses a direction at each step. The default `push` needs less memory.
 - Add `-reuse_walks` to [reuse training walks](DATA.md#reuse-training-walks) when the only new item in a test history is the validation target. The learner shares that item's walk across users and scores other histories from scratch.
+- For repeated validation targets, try `-reuse_tiles=8` in place of `-reuse_walks`. It [shares item walks across batches](DATA.md#share-item-walks-across-batches) and limits the number of stored item trajectories per tile.
 - Use `-profile` to [time loading, fitting, scoring and evaluation](DATA.md#outputs). Use `-reference` to compare the default fit with the scalar implementation.
 - Read the [technical report](output/pdf/perdif-optimizations.pdf) or its [LaTeX source](docs/perdif-optimizations.tex) for the derivation, memory costs and measured results.
 
@@ -99,6 +100,8 @@ In the [parallel loading benchmark](benchmark/README.md#parallel-candidate-loadi
 ```
 
 With profiling off, adding `-reuse_walks` to this configuration cut median wall time from **577 to 452 ms** with one compute worker and **136 to 113 ms** with ten in the [Phase VI benchmark](benchmark/README.md#training-walk-reuse). All 7,307 target ranks matched fresh scoring. Scores can differ by roundoff. The flag is optional and the default remains a fresh test walk.
+
+In the [Phase VII comparison](benchmark/README.md#cross-batch-walk-reuse), `-reuse_tiles=8` reduced the number of added-item walks from **2,792 to 953**. Median wall time with one worker fell from **442 to 402 ms** relative to `-reuse_walks` in the same build. The best tile size depends on memory and how often targets repeat.
 
 ## Inspect convergence
 
@@ -121,6 +124,8 @@ The tests use Python 3.8 or later with only the standard library. Tests write th
 | `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
 
 Compare the two production solvers with `python3 benchmark/hull.py --threads 1 --reps 4 --json hull.json` after `make`. The [benchmark guide](benchmark/README.md#production-hull-solver) also covers full-precision comparisons.
+
+To compare fresh scoring, within-batch reuse and tiled reuse in the same executable, run `python3 benchmark/reuse.py --tiles 8 --threads 1 4 10 --reps 6 --json tiles.json`. The [benchmark guide](benchmark/README.md#cross-batch-walk-reuse) covers memory use and full-precision validation.
 
 Build the separate research program with `make perdif_solvers` and run `python3 benchmark/solvers.py --reps 4 --json solvers.json` to compare training loss, scores, ranks and timings.
 

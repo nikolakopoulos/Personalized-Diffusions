@@ -300,6 +300,65 @@ done
 
 In [six comparisons](results/reuse-checks-m4.txt), all 43,842 target ranks matched and the largest absolute difference across 43,842,000 scores was `1.041e-17` or less. The [tie safeguard](../docs/method.md#10-reuse-training-walks) returned fresh scores for 227 users at one step and six users in each three-step pairwise comparison. All other rows used the combined walks.
 
+## Cross-batch walk reuse
+
+[Phase VII](../output/pdf/perdif-optimizations.pdf#page=22) adds `-reuse_tiles=N`. The learner prepares one trajectory per distinct eligible validation item per model, then gathers the corrections using each user's candidates and weights. The [scheduler](../docs/method.md#11-share-item-walks-across-batches) limits a tile to *N* items. The default CLI still scores a fresh test walk.
+
+```sh
+make -j2 all perdif_compare
+python3 benchmark/reuse.py --tiles 8 --threads 1 4 10 --reps 6 --json tiles-8.json
+for limit in 1 32; do
+  python3 benchmark/reuse.py --tiles "$limit" --threads 1 10 --reps 6 \
+    --json "tiles-$limit.json"
+done
+```
+
+Adding `--tiles` to the [Phase VI driver](reuse.py) compares fresh test walks, within-batch reuse and tiled reuse in the same executable. Each set of six trials uses all six permutations of the three modes. The driver independently counts distinct eligible targets from the original text files, verifies the number of correction walks and checks the response buffer size against the item limit. Untimed profiles compare every saved prediction and rank in original user order. Timing includes scheduling, response construction and scoring. The cold cache build, profiling and prediction output stay outside the timed launches.
+
+### Phase VII results
+
+The [eight-item experiment](results/tiles-8-m4.json) used the same M4, Make flags and Yahoo setup as Phase VI, with the hull solver, three steps, one-hot loss, automatic traversal, a warm cache, four input threads and one BLAS thread. Each cell shows median **compute / wall time in milliseconds** over six launches. Each percentage compares unrounded wall medians in the same row.
+
+| Workers | Fresh | Within batch (VI) | Tiled (VII) | Saved vs VI | Saved vs fresh |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 537.2 / 577.6 | 403.3 / 441.9 | 361.4 / 401.7 | 9.1% | 30.5% |
+| 4 | 149.2 / 190.4 | 115.0 / 156.1 | 102.9 / 145.9 | 6.5% | 23.4% |
+| 10 | 94.4 / 134.8 | 72.8 / 112.6 | 66.6 / 107.3 | 4.7% | 20.4% |
+
+All 7,307 histories qualified. Phase VI used 645 shared corrections and 2,147 independent ones. Tiled scoring used 953 corrections in 120 tiles. The 65.9% reduction in trajectories affects only part of the workload. Users still require individual training walks, fits and score gathers.
+
+### Tile size and memory
+
+The three studies below had separate baselines, with 126 timed launches in total. Positive changes indicate slower wall time. `peak_bytes` measures the largest single tile's response array. Multiply by the number of active workers for an upper bound on all live response arrays. Each worker also needs the [paired workspace](../docs/library.md#fit-and-score-paired-queries).
+
+| Item limit | Tiles | Peak KiB | 1 worker vs VI | 10 workers vs VI |
+| ---: | ---: | ---: | ---: | ---: |
+| [1](results/tiles-1-m4.json) | 953 | 77.6 | +11.4% | +4.3% |
+| [8](results/tiles-8-m4.json) | 120 | 621 | −9.1% | −4.7% |
+| [32](results/tiles-32-m4.json) | 30 | 2,484 | −10.8% | +2.8% |
+
+An item limit of one can leave many eight-user batches underfilled. Larger tiles increase memory pressure and reduce the number of independent jobs. Start with eight for this workload and check the trade-off on the intended machine. If few targets repeat, the preparation and gathering costs can outweigh the savings.
+
+### Check tiled scores at full precision
+
+```sh
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+cache=$(mktemp -d)
+for solver in hull projected; do
+  for loss in '' '-bpr_fit'; do
+    ./perdif_compare reuse -reuse_tiles=8 -strategy=dictionary -max_walk=3 \
+      -solver="$solver" $loss -traversal=auto -input_threads=4 \
+      -cache_dir="$cache" -cache_inputs
+  done
+done
+for k in 1 10; do
+  ./perdif_compare reuse -reuse_tiles=8 -strategy=dictionary -max_walk="$k" \
+    -solver=hull -traversal=auto -input_threads=4 -cache_dir="$cache" -cache_inputs
+done
+```
+
+The [six full-precision comparisons](results/tiles-checks-m4.txt) used the same grouped queries on both sides with one calling thread. All weights, continuations and 43,842 target ranks matched fresh scoring. The maximum absolute difference across 43,842,000 scores was about `1.04e-17`. The comparator includes tile creation in `reuse_s` and excludes planning, input and output. Use the Python experiment to measure end-to-end performance.
+
 ## Experimental solvers
 
 [Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).

@@ -80,8 +80,20 @@ def check_cache(log, models, inputs, cold):
             raise ValueError(f"expected {count} {name} cache '{action}' messages, got {messages}")
 
 
+def read_tiles(output, limit, meta):
+    lines = re.findall(r"^Tiles count=(\d+) walks=(\d+) peak_bytes=(\d+)$", output, re.M)
+    if len(lines) != 1:
+        raise ValueError("expected one tile profile")
+    count, walks, peak = map(int, lines[0])
+    # Step zero is implicit. Each stored walk occupies K catalog-sized vectors.
+    width, remainder = divmod(peak, 8 * int(meta["items"]) * int(meta["max_walk"]))
+    if remainder or width > min(limit, walks) or not count <= walks <= count * width:
+        raise ValueError("inconsistent tile counts or memory use")
+    return dict(count=count, walks=walks, peak_bytes=peak)
+
+
 def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=False, scores=False,
-           solver="hull", max_walk=3, pairwise=False, reuse=False):
+           solver="hull", max_walk=3, pairwise=False, reuse=False, tiles=None):
     loaders = INPUT_THREADS.get(mode)
     inputs = mode != "candidates"
     traversal = "auto" if loaders else mode
@@ -92,7 +104,9 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
            f"-traversal={traversal}"]
     if pairwise:
         cmd.append("-bpr_fit")
-    if reuse:
+    if tiles is not None:
+        cmd.append(f"-reuse_tiles={tiles}")
+    elif reuse:
         cmd.append("-reuse_walks")
     if inputs:
         cmd.append("-cache_inputs")
@@ -113,15 +127,17 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
         raise ValueError(f"missing CLI timings from {binary}")
     lines = (dest / "learn.tsv").read_text().splitlines()
     meta = dict(line.split("\t", 1) for line in lines[1:])
-    # The CLI assigns groups of eight users, up to 1024 work blocks per model.
-    workers = min(threads, 1024, (int(meta["users"]) + 7) // 8)
-    if int(compute[1]) != workers:
-        raise ValueError(f"expected {workers} workers, saw {compute[1]}")
+    # Tile scheduling can use fewer workers when few targets need diffusion.
+    limit = min(threads, 1024, (int(meta["users"]) + 7) // 8)
+    workers = int(compute[1])
+    if not 1 <= workers <= limit or (tiles is None and workers != limit):
+        raise ValueError(f"unexpected worker count {workers} for a budget of {limit}")
     expected = dict(kernels="batch", strategy="dictionary", solver=solver,
                     loss="pairwise" if pairwise else "rmse",
                     max_walk=str(max_walk), workers=compute[1], traversal=traversal,
                     diagnostics="0", save_vals=str(int(scores)))
-    if meta.pop("reuse_walks", "0") != str(int(reuse)):
+    if (meta.pop("reuse_walks", "0") != str(int(reuse or tiles is not None))
+            or meta.pop("reuse_tiles", None) != (str(tiles) if tiles is not None else None)):
         raise ValueError("incorrect walk reuse mode")
     if loaders:
         expected["input_threads"] = str(loaders)
@@ -138,7 +154,7 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
         meta.pop("cache_inputs", None)
     if profile:
         times = read_profile(proc.stdout, loaders)
-        if reuse:
+        if reuse or tiles is not None:
             lines = re.findall(r"^Reuse applied=(\d+) history=(\d+) tie=(\d+)$", proc.stdout, re.M)
             if len(lines) != 1 or times["score"] != 0:
                 raise ValueError("expected one fused fit and score profile with reuse counters")
@@ -146,6 +162,8 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
             if sum(counts.values()) != models * int(meta["users"]):
                 raise ValueError("inconsistent walk reuse counts")
             times["reuse"] = counts
+        if tiles is not None:
+            times["tiles"] = read_tiles(proc.stdout, tiles, meta)
     else:
         times = dict(input_s=float(load[1]), compute_s=float(compute[2]), wall_s=wall)
     return meta, workers, metrics, times

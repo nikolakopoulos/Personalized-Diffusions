@@ -1,7 +1,7 @@
 # A downstream project. Configure only against the installed package.
 cmake_minimum_required(VERSION 3.18)
 project(PerDifConsumer LANGUAGES C)
-find_package(PerDif 1.5 CONFIG REQUIRED)
+find_package(PerDif 1.6 CONFIG REQUIRED)
 add_executable(consumer ../../examples/quickstart.c)
 target_compile_features(consumer PRIVATE c_std_11)
 target_link_libraries(consumer PRIVATE PerDif::perdif)

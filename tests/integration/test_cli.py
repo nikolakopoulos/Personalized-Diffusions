@@ -186,6 +186,26 @@ class PerDif(unittest.TestCase):
         self.assertEqual(self.metadata(self.out / "learn.tsv"), dict(meta, reuse_walks="1"))
         self.assertEqual(expected, {p: p.read_bytes() for p in expected})
 
+        # The 18 compatible histories require just two walks, including one
+        # that is replayed for all nine of its users after a target tie.
+        text = self.command("learn", *args, "-reuse_tiles=1")
+        self.assertIn("Reuse applied=9 history=8 tie=9", text.splitlines())
+        self.assertIn("Tiles count=2 walks=2 peak_bytes=48", text.splitlines())
+        self.assertEqual(expected, {p: p.read_bytes() for p in expected})
+
+    def test_reuse_tiles_without_eligible_histories(self):
+        # One dropped training item, one wrong addition, one unchanged history.
+        (self.data / "R_full.csr").write_text("2 1 6 1\n4 1 3 1\n4 1\n")
+        self.repeat_users(19)
+        args = ["-max_walk=3", "-save_vals", "-profile", "-usr_threads=4"]
+        self.command("learn", *args)
+        expected = {p: p.read_bytes() for p in self.out.rglob("*") if p.is_file()
+                    and p.name != "learn.tsv"}
+        text = self.command("learn", *args, "-reuse_tiles=2")
+        self.assertIn("Reuse applied=0 history=19 tie=0", text.splitlines())
+        self.assertIn("Tiles count=0 walks=0 peak_bytes=0", text.splitlines())
+        self.assertEqual(expected, {p: p.read_bytes() for p in expected})
+
     def test_reuse_walks_preserves_user_and_model_order(self):
         # Interleaved targets pack into three homogeneous batches, a mixed
         # batch and a singleton. Histories vary even within each target.
@@ -202,31 +222,77 @@ class PerDif(unittest.TestCase):
         args = ["-max_walk=3", "-save_vals", "-diagnostics", "-strategy=dictionary",
                 "-traversal=auto", "-bpr_fit"]
         for solver in ("projected", "hull"):
-            with self.subTest(solver=solver):
-                fresh = self.root / solver / "fresh"
-                reuse = self.root / solver / "reuse"
-                self.command("learn", *args, "-solver=" + solver, "-usr_threads=1",
-                             f"-output_dir={fresh}")
-                text = self.command("learn", *args, "-solver=" + solver, "-reuse_walks",
-                                    "-num_threads=4", f"-output_dir={reuse}")
-                self.assertNotIn("Reuse ", text)
+            fresh = self.root / solver / "fresh"
+            self.command("learn", *args, "-solver=" + solver, "-usr_threads=1",
+                         f"-output_dir={fresh}")
+            meta = self.metadata(fresh / "learn.tsv")
+            for tiles, workers in ((0, 4), (1, 4), (2, 4), (8, 1)):
+                with self.subTest(solver=solver, tiles=tiles, workers=workers):
+                    reuse = self.root / solver / f"reuse-{tiles}"
+                    flags = [f"-reuse_tiles={tiles}", "-profile"] if tiles else ["-reuse_walks"]
+                    text = self.command("learn", *args, "-solver=" + solver, *flags,
+                                        f"-num_threads={workers}", f"-output_dir={reuse}")
+                    actual = self.metadata(reuse / "learn.tsv")
+                    expected = dict(meta, reuse_walks="1", workers=str(workers))
+                    if tiles:
+                        self.assertLessEqual(1, int(actual["workers"]))
+                        self.assertLessEqual(int(actual["workers"]), workers)
+                        expected.update(reuse_tiles=str(tiles), workers=actual["workers"])
+                        # Three distinct validation targets per model, 18 doubles per walk.
+                        profile, = (s for s in text.splitlines() if s.startswith("Tiles "))
+                        counts = dict(field.split("=") for field in profile.split()[1:])
+                        self.assertEqual(int(counts["walks"]), 6)
+                        self.assertTrue(2 <= int(counts["count"]) <= 6)
+                        self.assertIn(int(counts["peak_bytes"]),
+                                      [144 * i for i in range(1, min(3, tiles) + 1)])
+                    else:
+                        self.assertNotIn("Reuse ", text)
+                        self.assertNotIn("Tiles ", text)
+                    self.assertEqual(actual, expected)
+                    self.check_reuse_output(fresh, reuse, meta, n)
+
+    def test_reuse_tiles_shares_one_popular_item_across_workers(self):
+        # All users add item 2, with three interleaved history and candidate
+        # patterns. Eleven full batches and a singleton share the same tile.
+        n = 89
+        (self.data / "R.csr").write_text("1 1\n4 1\n6 1 4 1\n")
+        (self.data / "R_full.csr").write_text("2 1 1 1\n4 1 2 1\n4 1 2 1 6 1\n")
+        (self.data / "CV.csr").write_text("1 2 2 2 3 2\n1 4 2 1 3 1\n1 5 2 6 3 3\n")
+        (self.data / "TestSet.csr").write_text("1 3 2 6 3 5\n1 4 2 1 3 1\n1 5 2 3 3 3\n")
+        self.repeat_users(n)
+        args = ["-max_walk=3", "-save_vals", "-diagnostics", "-strategy=dictionary",
+                "-solver=hull", "-traversal=auto"]
+        for models, threads in ((1, "-usr_threads=4"), (2, "-num_threads=4")):
+            with self.subTest(models=models):
+                if models == 2:
+                    (self.data / "selected_item_models/reverse.model").write_text(
+                        "6 1\n1 1\n2 1\n3 1\n4 1\n5 1\n")
+                fresh, reuse = self.root / f"fresh-{models}", self.root / f"reuse-{models}"
+                self.command("learn", *args, "-usr_threads=1", f"-output_dir={fresh}")
+                text = self.command("learn", *args, threads, "-reuse_tiles=8", "-profile",
+                                    f"-output_dir={reuse}")
+                self.assertIn(f"Tiles count={models} walks={models} peak_bytes=144",
+                              text.splitlines())
                 meta = self.metadata(fresh / "learn.tsv")
                 self.assertEqual(self.metadata(reuse / "learn.tsv"),
-                                 dict(meta, workers="4", reuse_walks="1"))
-                for i, model in enumerate(("cycle.model", "reverse.model")):
-                    self.assertEqual(meta[f"model_{i}"], model)
-                    for name in (f"model_parameters/{model}.theta", f"model_parameters/{model}.mu",
-                                 f"model_parameters/{model}.diagnostics.tsv",
-                                 f"predictions/{model}.results"):
-                        self.assertEqual((fresh / name).read_bytes(), (reuse / name).read_bytes(),
-                                         name)
-                    expected = matrix(fresh / f"predictions/w{i}.pred")
-                    actual = matrix(reuse / f"predictions/w{i}.pred")
-                    self.assertEqual([len(row) for row in actual], [4] * n)
-                    for row, ref in zip(actual, expected):
-                        for score, value in zip(row, ref):
-                            # A last-place change is possible in ten-decimal text.
-                            self.assertAlmostEqual(score, value, delta=1.01e-10)
+                                 dict(meta, workers="4", reuse_walks="1", reuse_tiles="8"))
+                self.check_reuse_output(fresh, reuse, meta, n, models)
+
+    def check_reuse_output(self, fresh, reuse, meta, n, models=2):
+        for i, model in enumerate(("cycle.model", "reverse.model")[:models]):
+            self.assertEqual(meta[f"model_{i}"], model)
+            for name in (f"model_parameters/{model}.theta", f"model_parameters/{model}.mu",
+                         f"model_parameters/{model}.diagnostics.tsv",
+                         f"predictions/{model}.results"):
+                self.assertEqual((fresh / name).read_bytes(), (reuse / name).read_bytes(),
+                                 name)
+            expected = matrix(fresh / f"predictions/w{i}.pred")
+            actual = matrix(reuse / f"predictions/w{i}.pred")
+            self.assertEqual([len(row) for row in actual], [4] * n)
+            for row, ref in zip(actual, expected):
+                for score, value in zip(row, ref):
+                    # A last-place change is possible in ten-decimal text.
+                    self.assertAlmostEqual(score, value, delta=1.01e-10)
 
     def test_projection_modes_and_diagnostics(self):
         self.repeat_users(11)
@@ -428,10 +494,16 @@ class PerDif(unittest.TestCase):
                     "-dataset=missing", "-dataset=..", "-projection=", "-projection=fast", "extra"):
             with self.subTest(arg=arg):
                 self.command("learn", arg, success=False)
-        for arg in ("-projection=auto", "-projection=baseline", "-diagnostics", "-reuse_walks"):
+        for arg in ("-projection=auto", "-projection=baseline", "-diagnostics", "-reuse_walks",
+                    "-reuse_tiles=1"):
             self.command("mselect", arg, success=False)
             self.command("learn", "-reference", arg, success=False)
             self.command("learn", arg, "-reference", success=False)
+        for arg in ("-reuse_tiles", "-reuse_tiles=0", "-reuse_tiles=-1", "-reuse_tiles=1.5",
+                    "-reuse_tiles=999999999999999999999"):
+            self.command("learn", arg, success=False)
+        self.command("learn", "-reuse_walks", "-reuse_tiles=2", success=False)
+        self.command("learn", "-reuse_tiles=2", "-reuse_walks", success=False)
         self.command("mselect", "-max_walk=2", "-save_vals", success=False)
         for value in ("1 1 2 1\n", "1 1 2 1 3 99\n", "1 1 2 1 2 1\n",
                       "1 1 2 5 3 6\n", "1 4 2 5 3 6\n"):

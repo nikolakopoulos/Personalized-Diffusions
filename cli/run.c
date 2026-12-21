@@ -13,6 +13,7 @@
 #include <time.h>
 
 #include "cli.h"
+#include "tiles.h"
 
 _Noreturn void fail(const char *format, ...) {
     va_list args;
@@ -70,7 +71,28 @@ static void add_metrics(perdif_metrics *sum, perdif_metrics m) {
 typedef struct {
     double fit, score, evaluate;
     size_t applied, history, tie;
+    size_t tiles, walks, peak_bytes;
 } timings_t;
+
+// Only a tile spanning multiple jobs needs synchronization. The first job
+// prepares the responses, and the last completed job releases them.
+typedef struct {
+    pthread_mutex_t lock;
+    perdif_walk_tile *tile;
+    size_t completed;
+} shared_tile;
+
+static void lock_tile(shared_tile *slot) {
+    int err = pthread_mutex_lock(&slot->lock);
+    if (err)
+        fail("Cannot lock tile: %s", strerror(err));
+}
+
+static void unlock_tile(shared_tile *slot) {
+    int err = pthread_mutex_unlock(&slot->lock);
+    if (err)
+        fail("Cannot unlock tile: %s", strerror(err));
+}
 
 // Accumulate validation metrics in fixed blocks of users. Their boundaries
 // and summation order do not change when the number of workers changes.
@@ -80,6 +102,10 @@ typedef struct {
     result_t *results;
     size_t blocks, workers;
     const size_t *order;
+    const tile_job *jobs;
+    shared_tile *shared;
+    size_t shared_count;
+    perdif_walk_tile *tile; // Borrowed for this job.
     atomic_size_t *next;
     timings_t times;
 } worker_t;
@@ -169,11 +195,17 @@ static void learn_paired(worker_t *w, size_t m, size_t from, size_t count,
     double *theta = parameters, *mu = parameters + CHUNK * (o->k + 1);
     queries(train, &w->data->train, from, count, w->order);
     queries(test, &w->data->test, from, count, w->order);
-    check(perdif_fit_score_batch(model->model, workspace, train, test, count, o->strategy,
-                                 o->loss, theta, mu, scores, o->solver, o->projection,
-                                 result->diagnostics ? diagnostics : NULL,
-                                 result->solver_info ? solvers : NULL, o->profile ? reuse : NULL),
-          model, w->order[from]);
+    perdif_diagnostics *diag = result->diagnostics ? diagnostics : NULL;
+    perdif_solver_info *info = result->solver_info ? solvers : NULL;
+    perdif_reuse_status *status = o->profile ? reuse : NULL;
+    if (w->tile)
+        check(perdif_fit_score_tiled(w->tile, workspace, train, test, count, o->strategy,
+                                     o->loss, theta, mu, scores, o->solver, o->projection,
+                                     diag, info, status), model, w->order[from]);
+    else
+        check(perdif_fit_score_batch(model->model, workspace, train, test, count, o->strategy,
+                                     o->loss, theta, mu, scores, o->solver, o->projection,
+                                     diag, info, status), model, w->order[from]);
     for (size_t j = 0; j < count; ++j) {
         size_t u = w->order[from + j];
         memcpy(result->theta + u * (o->k + 1), theta + j * (o->k + 1),
@@ -248,6 +280,47 @@ static void learn(worker_t *w, size_t m, size_t from, size_t count,
         w->times.evaluate += seconds() - start;
 }
 
+static void acquire_tile(worker_t *w, size_t m, const tile_job *job, perdif_workspace *workspace,
+                         shared_tile *slot) {
+    const item_model_t *model = &w->data->models[m];
+    double start = w->options->profile ? seconds() : 0;
+    if (slot)
+        lock_tile(slot);
+    if (slot && slot->tile) {
+        w->tile = slot->tile;
+    } else {
+        check(perdif_walk_tile_create(&w->tile, model->model, workspace, job->seeds),
+              model, w->order[job->from]);
+        if (slot)
+            slot->tile = w->tile;
+        if (w->options->profile) {
+            ++w->times.tiles;
+            w->times.walks += job->seeds.count;
+            size_t bytes = job->seeds.count * w->options->k * w->data->n_items * sizeof(double);
+            if (bytes > w->times.peak_bytes)
+                w->times.peak_bytes = bytes;
+        }
+    }
+    if (slot)
+        unlock_tile(slot);
+    if (w->options->profile)
+        w->times.fit += seconds() - start;
+}
+
+static void release_tile(worker_t *w, const tile_job *job, shared_tile *slot) {
+    if (slot) {
+        lock_tile(slot);
+        if (++slot->completed == job->parts) {
+            perdif_walk_tile_free(slot->tile);
+            slot->tile = NULL;
+        }
+        unlock_tile(slot);
+    } else {
+        perdif_walk_tile_free(w->tile);
+    }
+    w->tile = NULL;
+}
+
 static void *run_worker(void *arg) {
     // Keep counters local through the hot loop. Publish once before join.
     worker_t local = *(worker_t *)arg;
@@ -279,10 +352,31 @@ static void *run_worker(void *arg) {
         // -num_threads distributes workers across models first.
         size_t m = o->total_threads ? task % data->n_models : task / w->blocks;
         size_t b = o->total_threads ? task / data->n_models : task % w->blocks;
-        size_t from = (b * chunks / w->blocks) * CHUNK;
-        size_t end = ((b + 1) * chunks / w->blocks) * CHUNK;
-        if (end > data->n_users)
-            end = data->n_users;
+        size_t from, end;
+        shared_tile *slot = NULL;
+        const tile_job *job = w->jobs ? &w->jobs[b] : NULL;
+        if (job) {
+            if (job->parts > 1) {
+                if (o->total_threads) {
+                    // Keep the parts of each model's tile consecutive, so
+                    // claiming a later tile leaves no unclaimed parts behind.
+                    size_t first = b - job->part;
+                    size_t offset = task - first * data->n_models;
+                    m = offset / job->parts;
+                    job = &w->jobs[first + offset % job->parts];
+                }
+                slot = w->shared + m * w->shared_count + job->slot;
+            }
+            from = job->from;
+            end = job->end;
+            if (job->seeds.count)
+                acquire_tile(w, m, job, workspace, slot);
+        } else {
+            from = (b * chunks / w->blocks) * CHUNK;
+            end = ((b + 1) * chunks / w->blocks) * CHUNK;
+            if (end > data->n_users)
+                end = data->n_users;
+        }
         for (size_t u = from; u < end; u += chunk) {
             size_t n = end - u < chunk ? end - u : chunk;
             if (o->selection)
@@ -290,6 +384,8 @@ static void *run_worker(void *arg) {
             else
                 learn(w, m, u, n, workspace, scores, scratch);
         }
+        if (w->tile)
+            release_tile(w, job, slot);
     }
     perdif_workspace_free(workspace);
     free(scratch);
@@ -303,6 +399,15 @@ static timings_t execute(worker_t plan) {
     atomic_init(&next, 0);
     plan.next = &next;
     timings_t total = {0};
+    size_t slots = product(plan.shared_count, plan.data->n_models);
+    if (slots) {
+        plan.shared = allocate(slots, sizeof(*plan.shared));
+        for (size_t i = 0; i < slots; ++i) {
+            int err = pthread_mutex_init(&plan.shared[i].lock, NULL);
+            if (err)
+                fail("Cannot initialize tile lock: %s", strerror(err));
+        }
+    }
     worker_t *workers = allocate(plan.workers, sizeof(*workers));
     pthread_t *threads = allocate(plan.workers, sizeof(*threads));
     for (size_t i = 0; i < plan.workers; ++i) {
@@ -321,7 +426,14 @@ static timings_t execute(worker_t plan) {
         total.applied += workers[i].times.applied;
         total.history += workers[i].times.history;
         total.tie += workers[i].times.tie;
+        total.tiles += workers[i].times.tiles;
+        total.walks += workers[i].times.walks;
+        if (workers[i].times.peak_bytes > total.peak_bytes)
+            total.peak_bytes = workers[i].times.peak_bytes;
     }
+    for (size_t i = 0; i < slots; ++i)
+        pthread_mutex_destroy(&plan.shared[i].lock);
+    free(plan.shared);
     free(workers);
     free(threads);
     return total;
@@ -376,10 +488,22 @@ int run_command(int argc, char **argv, bool selection) {
     worker_t plan = {.options = &args, .data = &data, .results = out,
                      .blocks = blocks, .workers = workers};
     start = seconds();
-    size_t *order = args.reuse_walks ? reuse_order(&data) : NULL;
-    plan.order = order;
+    tile_plan tiles = {0};
+    if (args.reuse_tiles) {
+        size_t per_model = args.total_threads ? 1 + (workers - 1) / data.n_models : workers;
+        tiles = plan_tiles(&data, args.reuse_tiles, per_model);
+        plan.jobs = tiles.jobs;
+        plan.shared_count = tiles.shared;
+        plan.blocks = tiles.count;
+        limit = args.total_threads ? product(tiles.count, data.n_models) : tiles.count;
+        if (workers > limit)
+            plan.workers = workers = limit;
+    } else if (args.reuse_walks) {
+        tiles.order = reuse_order(&data);
+    }
+    plan.order = tiles.order;
     timings_t times = execute(plan);
-    free(order);
+    free_tiles(&tiles);
     if (selection)
         reduce_validation(plan);
     double elapsed = seconds() - start;
@@ -394,6 +518,8 @@ int run_command(int argc, char **argv, bool selection) {
                data.split_workers, data.candidate_profile.checksum_workers);
     if (args.profile && args.reuse_walks)
         printf("Reuse applied=%zu history=%zu tie=%zu\n", times.applied, times.history, times.tie);
+    if (args.profile && args.reuse_tiles)
+        printf("Tiles count=%zu walks=%zu peak_bytes=%zu\n", times.tiles, times.walks, times.peak_bytes);
     write_results(&args, &data, out, workers);
     for (size_t i = 0; i < data.n_models; ++i) {
         free(out[i].theta);

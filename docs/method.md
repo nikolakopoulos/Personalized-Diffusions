@@ -141,6 +141,28 @@ $$
 
 The [paired call](library.md#fit-and-score-paired-queries) checks membership against the seeded training state and rejects duplicates in the test history. Equal cardinality and membership in the union then prove the set equality regardless of input order. The optimizer receives exactly the original validation design. A separate buffer gathers $T p_k$ while that walk is live. Only after fitting does the scorer apply the learned weights to the two terms.
 
-The CLI packs full groups of eight by validation target, keeps the unfilled groups in user order and restores the original row indices on output. If every query in a group qualifies and shares $v$, one scalar walk supplies $d_k$ to all of them. Their histories, candidates and weights remain separate. Mixed groups use the batched kernel, with ordinary test seeds for incompatible histories. No response is retained across batches or models.
+With `-reuse_walks` the CLI packs full groups of eight by validation target, keeps the unfilled groups in user order and restores the original row indices on output. If every query in a group qualifies and shares $v$, one scalar walk supplies $d_k$ to all of them. Their histories, candidates and weights remain separate. Mixed groups use the batched kernel, with ordinary test seeds for incompatible histories. No response is retained across batches or models.
 
 Floating-point addition can move a score across the target. If any different item lies within $2\times10^{-12}$ of the target, the scorer reruns the original test batch and replaces the affected rows. This absolute threshold is a heuristic for deciding when to recompute. Ranking still counts every negative with a score greater than or equal to the target. Use fresh walks when identical arithmetic is required. The [benchmark](../benchmark/README.md#training-walk-reuse) checks ranks before and after text output.
+
+## 11. Share item walks across batches
+
+For a fixed model, only the validation item $v$ determines the correction trajectory. Each user still supplies their own test selector $T_u$ and weights $\theta_{uk}$. For a set of $b$ distinct seeds, the [tile](../src/diffusion/tile.c) stores
+
+$$
+D_v[k,j] = \big[(P^\top)^k e_v\big]_j,\qquad k=1,\ldots,K.
+$$
+
+The tiled call reconstructs step zero by testing candidate IDs for equality with $v$. It gathers each later step from the corresponding row of $D_v$ and uses the same weighted sum and tie rule as the paired call. Preparing all destinations costs $b K n$ doubles on an $n$-node model. It allows every user to supply a different candidate list without a new graph traversal.
+
+The [scheduler](../cli/tiles.c) groups eligible users by validation target. For $d>0$ distinct targets, item limit $B$ and per-model worker budget $w$, it creates
+
+$$
+L = \max\left(\left\lceil d/B\right\rceil,\ \min(d,w)\right)
+$$
+
+tiles. It sorts targets by decreasing user count, breaking ties by ID, and assigns them cyclically to tiles. Thus no tile has more than $B$ targets, and popular targets start in different tiles. Incompatible histories occupy separate groups with no stored responses.
+
+For $U$ users the scheduler sets a threshold of $\lceil\lceil U/8\rceil/w\rceil$ batches. If a tile exceeds it, the CLI divides its batches among up to $w$ jobs. The first worker prepares the tile under a per-model lock. All jobs then read the same responses independently. The last job frees them. Ordinary tiles need no lock. Jobs for the same tile are consecutive in the queue, so the number of live response buffers is bounded by the number of workers. The outputs always use the original user indices.
+
+Fewer correction walks do not guarantee a shorter run. Small tiles can leave lanes empty at batch boundaries, and long walks increase storage and memory traffic. The [Phase VII benchmark](../benchmark/README.md#cross-batch-walk-reuse) compares fresh walks, within-batch reuse and tiled reuse with the same fit.

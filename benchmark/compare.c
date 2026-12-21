@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cli.h"
+#include "tiles.h"
 
 enum { BLOCK = CHUNK };
 
@@ -20,6 +21,8 @@ typedef struct {
     perdif_projection projection;
     double fit_s, score_s, walk_s;
     bool reuse;
+    perdif_walk_tile *tile;
+    size_t tiles, walks;
     size_t applied, history, tie, shared_blocks;
 } run_t;
 
@@ -54,9 +57,14 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
 
     if (run->reuse) {
         perdif_reuse_status reuse[BLOCK];
-        check(perdif_fit_score_batch(model, workspace, train, test, n, o->strategy, o->loss,
-                                     run->theta, run->mu, run->scores, run->solver,
-                                     run->projection, NULL, NULL, reuse));
+        if (run->tile)
+            check(perdif_fit_score_tiled(run->tile, workspace, train, test, n, o->strategy, o->loss,
+                                         run->theta, run->mu, run->scores, run->solver,
+                                         run->projection, NULL, NULL, reuse));
+        else
+            check(perdif_fit_score_batch(model, workspace, train, test, n, o->strategy, o->loss,
+                                         run->theta, run->mu, run->scores, run->solver,
+                                         run->projection, NULL, NULL, reuse));
         run->fit_s += seconds() - start;
         bool shared = n > 1;
         for (size_t u = 0; u < n; ++u) {
@@ -166,6 +174,7 @@ int main(int argc, char **argv) {
                  "projection compares two batch fits with diagnostics, baseline vs auto or reuse.\n"
                  "hull compares projected and hull batch fits, allowing rank changes.\n"
                  "reuse compares fresh test scoring with paired training and scoring.\n"
+                 "Add -reuse_tiles=N in reuse mode to test cross-batch scoring.\n"
                  "traversal compares text push against the same solver with -traversal=auto\n"
                  "or pull, optionally using -cache_dir=PATH -cache_inputs and -solver=hull.\n"
                  "Data: -dataset=NAME -input_dir=PATH -cache_dir=PATH -max_walk=K\n"
@@ -188,7 +197,9 @@ int main(int argc, char **argv) {
     options_t o = parse_options(argc - 1, argv + 1, selection);
     if (o.solver_name && !traversal && !reuse)
         fail("-solver only applies to perdif_learn and perdif_compare traversal or reuse");
-    if (o.reuse_walks || (reuse && o.reference))
+    if (o.reuse_tiles && !reuse)
+        fail("-reuse_tiles applies only to perdif_compare reuse and perdif_learn");
+    if ((o.reuse_walks && !o.reuse_tiles) || (reuse && o.reference))
         fail("Use perdif_compare reuse without -reuse_walks or -reference");
     if (traversal && o.reference)
         fail("Traversal checks need batched kernels");
@@ -223,7 +234,11 @@ int main(int argc, char **argv) {
             if (strcmp(reference.models[m].name, data.models[m].name))
                 fail("Item model names differ from text");
     }
-    size_t *order = reuse ? reuse_order(&data) : NULL;
+    tile_plan plan = {0};
+    if (o.reuse_tiles)
+        plan = plan_tiles(&data, o.reuse_tiles, 1);
+    else if (reuse)
+        plan.order = reuse_order(&data);
     size_t width = selection ? data.train.count : data.test.count;
     size_t rows = selection ? o.k + 1 : 1;
     run_t runs[2] = {{.projection = PERDIF_PROJECTION_BASELINE}, {.projection = o.projection}};
@@ -268,15 +283,28 @@ int main(int argc, char **argv) {
     size_t ranks = 0, changed = 0, stops = 0;
     double objective = 0, gap = 0, change = 0, feasibility = 0;
     for (size_t m = 0; m < data.n_models; ++m) {
-        for (size_t from = 0; from < data.n_users; from += BLOCK) {
-            size_t n = data.n_users - from < BLOCK ? data.n_users - from : BLOCK;
+        size_t job = 0, block_index = 0, end = plan.jobs ? 0 : data.n_users;
+        for (size_t from = 0; from < data.n_users;) {
+            if (from == end) {
+                const tile_job *next = &plan.jobs[job++];
+                end = next->end;
+                if (next->seeds.count) {
+                    double start = seconds();
+                    check(perdif_walk_tile_create(&runs[1].tile, data.models[m].model,
+                                                  workspace[1], next->seeds));
+                    runs[1].fit_s += seconds() - start;
+                    ++runs[1].tiles;
+                    runs[1].walks += next->seeds.count;
+                }
+            }
+            size_t n = end - from < BLOCK ? end - from : BLOCK;
             // Alternate which path runs first on consecutive blocks.
             for (size_t pass = 0; pass < 2; ++pass) {
-                size_t i = (from / BLOCK + pass) % 2;
+                size_t i = (block_index + pass) % 2;
                 const dataset_t *input = traversal && !i ? &reference : &data;
                 perdif_query train[BLOCK], test[BLOCK];
                 for (size_t u = 0; u < n; ++u) {
-                    size_t user = order ? order[from + u] : from + u;
+                    size_t user = plan.order ? plan.order[from + u] : from + u;
                     train[u] = query(&input->train, user);
                     if (!selection)
                         test[u] = query(&input->test, user);
@@ -315,6 +343,12 @@ int main(int argc, char **argv) {
                     ++ranks;
                 }
             }
+            ++block_index;
+            from += n;
+            if (from == end && runs[1].tile) {
+                perdif_walk_tile_free(runs[1].tile);
+                runs[1].tile = NULL;
+            }
         }
     }
 
@@ -336,9 +370,12 @@ int main(int argc, char **argv) {
                    runs[i].metrics.ndcg / ranks);
         printf("max_abs_theta=%.17g max_abs_mu=%.17g\n", theta, mu);
     } else if (reuse) {
-        printf("applied=%zu history=%zu tie=%zu shared_blocks=%zu fresh_s=%.9f reuse_s=%.9f\n",
-               runs[1].applied, runs[1].history, runs[1].tie, runs[1].shared_blocks,
-               runs[0].fit_s + runs[0].score_s, runs[1].fit_s);
+        printf("applied=%zu history=%zu tie=%zu ", runs[1].applied, runs[1].history, runs[1].tie);
+        if (o.reuse_tiles)
+            printf("tiles=%zu walks=%zu ", runs[1].tiles, runs[1].walks);
+        else
+            printf("shared_blocks=%zu ", runs[1].shared_blocks);
+        printf("fresh_s=%.9f reuse_s=%.9f\n", runs[0].fit_s + runs[0].score_s, runs[1].fit_s);
         printf("max_abs_theta=%.17g max_abs_mu=%.17g\n", theta, mu);
     } else if (selection)
         printf("reference_walk_s=%.9f batch_walk_s=%.9f\n", runs[0].walk_s, runs[1].walk_s);
@@ -352,7 +389,7 @@ int main(int argc, char **argv) {
 
     perdif_workspace_free(workspace[0]);
     perdif_workspace_free(workspace[1]);
-    free(order);
+    free_tiles(&plan);
     free(catalog);
     for (size_t i = 0; i < 2; ++i) {
         free(runs[i].scores);
