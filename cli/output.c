@@ -199,6 +199,8 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
                 o->strategy_name, o->loss == PERDIF_RMSE ? "rmse" : "pairwise");
         if (o->solver_name)
             write_text(f, "solver", o->solver_name);
+        if (o->reuse_walks)
+            write_text(f, "reuse_walks", "1");
         write_text(f, "projection", o->projection_name);
         write_text(f, "projection_backend",
                    o->projection == PERDIF_PROJECTION_AUTO ? perdif_projection_backend() : "portable");

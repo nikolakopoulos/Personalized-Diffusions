@@ -241,6 +241,33 @@ PERDIF_API perdif_status perdif_fit_batch_with_solver(
     perdif_loss loss, double *theta, double *mu, perdif_solver solver,
     perdif_projection projection, perdif_diagnostics *diagnostics, perdif_solver_info *info);
 
+/** How the paired batch call produced each user's test scores. */
+typedef enum {
+    PERDIF_REUSE_APPLIED = 0, /**< Combined training and single-item walks. */
+    PERDIF_REUSE_HISTORY,     /**< History differs from the required one-item update. */
+    PERDIF_REUSE_TIE          /**< Recomputed a possible tie using the full test history. */
+} perdif_reuse_status;
+
+/**
+ * Fit as in perdif_fit_batch_with_solver and score paired test queries on
+ * the same model. Test candidates have a common positive count s, which
+ * can differ from the training count. Supply count × s doubles for scores.
+ * The first test candidate is the target. Seen and repeated IDs are allowed.
+ * Pass NULL or count records for each of diagnostics, info and reuse.
+ *
+ * When test history is the union of training history and the validation
+ * target, reuse training walks and diffuse only the added item. Otherwise
+ * score the original test history. Roundoff can differ from fresh scoring.
+ * A near tie with the first candidate triggers fresh scoring as a safeguard.
+ * Use separate fit and score calls when identical arithmetic is required.
+ */
+PERDIF_API perdif_status perdif_fit_score_batch(
+    const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *train, const perdif_query *test, size_t count,
+    perdif_strategy strategy, perdif_loss loss, double *theta, double *mu,
+    double *scores, perdif_solver solver, perdif_projection projection,
+    perdif_diagnostics *diagnostics, perdif_solver_info *info, perdif_reuse_status *reuse);
+
 /** Mix walks using count × (K + 1) weights. Return count × r scores.
  * Set candidates to {NULL, 0} for every request to return count × n_nodes
  * scores in node order. Repeated or previously seen candidates are allowed.

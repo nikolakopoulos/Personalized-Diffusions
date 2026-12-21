@@ -87,6 +87,27 @@ perdif_workspace_free(work);
 
 Keep the same user order in `train` and `test`. Reuse the workspace for further calls before freeing it. Internally the library processes up to eight queries at a time. Training storage is created on demand and reused while the candidate count, strategy and loss stay the same. Share model data freely. Keep workspaces and outputs private to each caller. On any error discard the outputs of that call. The workspace remains reusable.
 
+### Fit and score paired queries
+
+Version 1.5 adds `perdif_fit_score_batch`. Use `find_package(PerDif 1.5 CONFIG REQUIRED)` when linking against the installed library. For the same model and user order, the following call replaces the two batch calls above. Use a live workspace and allocate `n` records for `reuse`, or pass `NULL` to omit them.
+
+```c
+status = perdif_fit_score_batch(model, work, train, test, n,
+                                 PERDIF_DICTIONARY, PERDIF_RMSE, theta, NULL,
+                                 scores, PERDIF_SOLVER_PROJECTED, PERDIF_PROJECTION_AUTO,
+                                 NULL, NULL, reuse);
+```
+
+The fitting inputs, outputs and optional diagnostic records follow `perdif_fit_batch_with_solver`. Each test list starts with its target and has the same positive length *s*, independent of the training candidate count. Provide *n × s* scores. Repeated and previously seen test IDs are valid. Use separate calls for a full catalog.
+
+| Per-user status | Test scoring |
+| --- | --- |
+| `PERDIF_REUSE_APPLIED` | The test history contains all training items plus the validation target. The scorer combines the training walk and a walk from that item. |
+| `PERDIF_REUSE_HISTORY` | The history is valid but differs from that update. The scorer starts from the complete test history. |
+| `PERDIF_REUSE_TIE` | A distinct candidate is within `2e-12` of the target. The scorer returns fresh scores for the row. |
+
+An invalid history still fails the call. The [derivation](method.md#10-reuse-training-walks) explains the roundoff safeguard. The paired workspace allocates an extra *8 × (K + 1) × s* doubles on demand. It retains capacity for the current test width and never reuses probabilities across calls. Query order is preserved. Grouping users with the same validation target in blocks of eight lets the library diffuse that item just once per eligible block. The CLI does this automatically.
+
 ### Choose a traversal
 
 With version 1.4 or later, use `find_package(PerDif 1.4 CONFIG REQUIRED)` to call the extended constructor. It accepts the same outgoing CSR arrays and an additional `perdif_traversal` argument.

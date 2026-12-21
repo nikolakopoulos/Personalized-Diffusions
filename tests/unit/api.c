@@ -372,6 +372,172 @@ static void test_hull_fit(size_t k) {
     perdif_model_free(m);
 }
 
+static void test_fit_score(void) {
+    // Two histories have the same size as the expected update, but one drops
+    // a seed and one adds the wrong item. The last query is a singleton tail.
+    enum { users = 9, n = 8, k = 3, r = 4 };
+    const perdif_query a = {ITEMS(0, 1), ITEMS(2, 3, 3)};
+    const perdif_query b = {ITEMS(2), ITEMS(3, 6, 7)};
+    const perdif_query train[users] = {a, a, b, a, a, a, b, a, a};
+    const perdif_query test[users] = {
+        {ITEMS(2, 1, 0), ITEMS(3, 4, 4, 0)},
+        {ITEMS(0, 1, 3), ITEMS(6, 1, 2, 0)},
+        {ITEMS(2, 3), ITEMS(3, 4, 5, 3)},
+        {ITEMS(0, 2, 4), ITEMS(7, 6, 2, 4)},
+        {ITEMS(1, 0, 2), ITEMS(6, 0, 7, 7)},
+        {ITEMS(0, 2, 1), ITEMS(4, 5, 2, 1)},
+        {ITEMS(2), ITEMS(0, 3, 4, 5)},
+        {ITEMS(1, 2, 0), ITEMS(2, 5, 5, 4)},
+        {ITEMS(0, 2, 1), ITEMS(3, 4, 5, 5)},
+    };
+    const perdif_reuse_status expected[users] = {
+        PERDIF_REUSE_APPLIED, PERDIF_REUSE_HISTORY, PERDIF_REUSE_APPLIED,
+        PERDIF_REUSE_HISTORY, PERDIF_REUSE_TIE, PERDIF_REUSE_TIE,
+        PERDIF_REUSE_HISTORY, PERDIF_REUSE_APPLIED, PERDIF_REUSE_APPLIED,
+    };
+    // Nodes 4 and 5 are unreachable. Nodes 6 and 7 tie at a positive score
+    // or differ by a few ulps. Only the ordinary scoring path decides rank.
+    const uint64_t offsets[] = {0, 2, 4, 5, 7, 7, 7, 7, 7}, ids[] = {2, 3, 6, 7, 3, 6, 7};
+    perdif_workspace *w;
+    OK(perdif_workspace_create(&w, n, k));
+    for (int mode = PERDIF_TRAVERSAL_PUSH; mode <= PERDIF_TRAVERSAL_AUTO; ++mode) {
+        perdif_model *m;
+        const double weights[] = {4, 1, 2, 2 + mode * 1e-14, 1 + mode, 1, 1};
+        OK(perdif_model_create_ex(&m, n, 7, offsets, ids, weights, mode));
+        for (int solver = PERDIF_SOLVER_PROJECTED; solver <= PERDIF_SOLVER_HULL; ++solver) {
+            for (int loss = PERDIF_RMSE; loss <= PERDIF_PAIRWISE; ++loss) {
+                double theta[users * (k + 1)], mu[users * k], scores[users * r];
+                double t[users * (k + 1)], c[users * k], fresh[users * r];
+                perdif_diagnostics diag[users], d[users];
+                perdif_solver_info info[users], record[users];
+                perdif_reuse_status reuse[users];
+                OK(perdif_fit_batch_with_solver(m, w, train, users, PERDIF_DICTIONARY, loss,
+                                                t, c, solver, PERDIF_PROJECTION_AUTO, d, record));
+                OK(perdif_score_batch(m, w, test, users, t, fresh));
+                OK(perdif_fit_score_batch(m, w, train, test, users, PERDIF_DICTIONARY, loss,
+                                          theta, mu, scores, solver, PERDIF_PROJECTION_AUTO,
+                                          diag, info, reuse));
+                for (size_t i = 0; i < users * (k + 1); ++i)
+                    assert(theta[i] == t[i]);
+                for (size_t i = 0; i < users * k; ++i)
+                    assert(mu[i] == c[i]);
+                for (size_t i = 0; i < users; ++i) {
+                    assert(reuse[i] == expected[i]);
+                    assert(info[i].used == record[i].used && info[i].transfers == record[i].transfers);
+                    assert(diag[i].reason == d[i].reason && diag[i].iterations == d[i].iterations);
+                    assert(diag[i].objective == d[i].objective && diag[i].dual_gap == d[i].dual_gap);
+                    for (size_t j = i * r; j < (i + 1) * r; ++j) {
+                        near(scores[j], fresh[j]);
+                        assert((scores[j] >= scores[i * r]) == (fresh[j] >= fresh[i * r]));
+                        if (reuse[i] != PERDIF_REUSE_APPLIED)
+                            assert(scores[j] == fresh[j]);
+                    }
+                }
+                // Change the candidate width and omit all optional outputs.
+                perdif_query single = {test[0].history, ITEMS(3)};
+                OK(perdif_fit_score_batch(m, w, train, &single, 1, PERDIF_DICTIONARY, loss,
+                                          theta, NULL, scores, solver, PERDIF_PROJECTION_AUTO,
+                                          NULL, NULL, NULL));
+                near(scores[0], fresh[0]);
+            }
+        }
+        perdif_model_free(m);
+    }
+    perdif_workspace_free(w);
+}
+
+static void test_shared_seed(void) {
+    // The chain 0 -> ... -> 8 makes the best length the distance to 4.
+    // Seed 9 is isolated, so the first user chooses length zero. All eight
+    // users add item 4, but each must sample its walk at their own length.
+    enum { users = 8, k = 4, r = 3 };
+    const uint64_t offsets[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8};
+    const uint64_t ids[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const double weights[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const perdif_items cv = ITEMS(4, 8);
+    const perdif_query train[users] = {
+        {ITEMS(9), cv}, {ITEMS(3), cv}, {ITEMS(2), cv}, {ITEMS(1), cv},
+        {ITEMS(0), cv}, {ITEMS(3, 9), cv}, {ITEMS(2, 9), cv}, {ITEMS(0, 9), cv},
+    };
+    const perdif_query test[users] = {
+        {ITEMS(4, 9), ITEMS(5, 4, 9)}, {ITEMS(3, 4), ITEMS(5, 0, 1)},
+        {ITEMS(4, 2), ITEMS(9, 6, 4)}, {ITEMS(1, 4), ITEMS(7, 2, 3)},
+        {ITEMS(0, 4), ITEMS(9, 4, 8)}, {ITEMS(9, 4, 3), ITEMS(0, 9, 5)},
+        {ITEMS(4, 9, 2), ITEMS(1, 6, 4)}, {ITEMS(0, 9, 4), ITEMS(8, 3, 2)},
+    };
+    const size_t best[users] = {0, 1, 2, 3, 4, 1, 2, 4};
+    perdif_model *m;
+    perdif_workspace *w;
+    OK(perdif_model_create(&m, 10, 8, offsets, ids, weights));
+    OK(perdif_workspace_create(&w, 10, k));
+    double theta[users * (k + 1)], fitted[users * (k + 1)], scores[users * r], fresh[users * r];
+    perdif_reuse_status reuse[users];
+    OK(perdif_fit_batch(m, w, train, users, PERDIF_SINGLE_BEST, PERDIF_RMSE, fitted, NULL));
+    OK(perdif_score_batch(m, w, test, users, fitted, fresh));
+    OK(perdif_fit_score_batch(m, w, train, test, users, PERDIF_SINGLE_BEST, PERDIF_RMSE,
+                              theta, NULL, scores, PERDIF_SOLVER_PROJECTED, PERDIF_PROJECTION_AUTO,
+                              NULL, NULL, reuse));
+    for (size_t i = 0; i < users; ++i) {
+        assert(reuse[i] == PERDIF_REUSE_APPLIED);
+        assert(theta[i * (k + 1) + best[i]] == 1);
+        for (size_t t = i * (k + 1); t < (i + 1) * (k + 1); ++t)
+            assert(theta[t] == fitted[t]);
+        for (size_t j = i * r; j < (i + 1) * r; ++j)
+            near(scores[j], fresh[j]);
+    }
+    perdif_workspace_free(w);
+    perdif_model_free(m);
+}
+
+static void test_fit_score_errors(void) {
+    perdif_model *m = example_model();
+    perdif_workspace *w;
+    OK(perdif_workspace_create(&w, 3, 1));
+    const perdif_query train = {ITEMS(0), ITEMS(1, 2)}, test = {ITEMS(1, 0), ITEMS(2, 0)};
+    const perdif_query bad[] = {
+        {{NULL, 0}, ITEMS(0, 2)}, {{NULL, 2}, ITEMS(0, 2)},
+        {ITEMS(0, 0), ITEMS(0, 2)}, {ITEMS(3, 0), ITEMS(0, 2)},
+        {ITEMS(0, 1), {NULL, 0}}, {ITEMS(0, 1), {NULL, 2}},
+        {ITEMS(0, 1), ITEMS(0, 3)}, {ITEMS(0, 1), {test.candidates.ids, SIZE_MAX}},
+    };
+    double theta[4], scores[4];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        INVALID(perdif_fit_score_batch(m, w, &train, bad + i, 1, PERDIF_FREE, PERDIF_RMSE,
+                                       theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                                       PERDIF_PROJECTION_AUTO, NULL, NULL, NULL));
+    const perdif_query pair[] = {train, train}, unequal[] = {test, {ITEMS(0), ITEMS(1)}};
+    INVALID(perdif_fit_score_batch(m, w, pair, unequal, 2, PERDIF_FREE, PERDIF_RMSE,
+                                   theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                                   PERDIF_PROJECTION_AUTO, NULL, NULL, NULL));
+    INVALID(perdif_fit_score_batch(m, w, &train, NULL, 1, PERDIF_FREE, PERDIF_RMSE,
+                                   theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                                   PERDIF_PROJECTION_AUTO, NULL, NULL, NULL));
+    INVALID(perdif_fit_score_batch(m, w, &train, &test, 1, PERDIF_FREE, PERDIF_RMSE,
+                                   theta, NULL, NULL, PERDIF_SOLVER_PROJECTED,
+                                   PERDIF_PROJECTION_AUTO, NULL, NULL, NULL));
+    INVALID(perdif_fit_score_batch(m, w, &test, &test, 1, PERDIF_FREE, PERDIF_RMSE,
+                                   theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                                   PERDIF_PROJECTION_AUTO, NULL, NULL, NULL));
+    OK(perdif_fit_score_batch(m, w, &train, &test, 1, PERDIF_SINGLE_BEST, PERDIF_RMSE,
+                              theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                              PERDIF_PROJECTION_AUTO, NULL, NULL, NULL));
+    near(scores[0], 0);
+    near(scores[1], 0.25);
+    // An isolated training seed selects length zero. Both the original
+    // seed and the new item must then carry half of the test mass.
+    const perdif_query isolated = {ITEMS(2), ITEMS(1, 0)}, added = {ITEMS(1, 2), ITEMS(0, 1, 2)};
+    perdif_reuse_status reuse;
+    OK(perdif_fit_score_batch(m, w, &isolated, &added, 1, PERDIF_SINGLE_BEST, PERDIF_RMSE,
+                              theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                              PERDIF_PROJECTION_AUTO, NULL, NULL, &reuse));
+    assert(theta[0] == 1 && reuse == PERDIF_REUSE_APPLIED);
+    near(scores[0], 0);
+    near(scores[1], 0.5);
+    near(scores[2], 0.5);
+    perdif_workspace_free(w);
+    perdif_model_free(m);
+}
+
 static void test_batch_errors(void) {
     perdif_workspace *w;
     INVALID(perdif_workspace_create(NULL, 3, 1));
@@ -472,6 +638,9 @@ int main(void) {
     test_traversal();
     test_hull_fit(1);
     test_hull_fit(31);
+    test_fit_score();
+    test_shared_seed();
+    test_fit_score_errors();
     test_batch_errors();
     test_recoverable_errors();
     puts("PerDif public API tests passed.");

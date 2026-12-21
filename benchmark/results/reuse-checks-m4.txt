@@ -1,0 +1,36 @@
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+applied=7307 history=0 tie=0 shared_blocks=645 fresh_s=0.532290000 reuse_s=0.410764002
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+applied=7301 history=0 tie=6 shared_blocks=645 fresh_s=0.549231999 reuse_s=0.432192001
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=projected strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=3
+applied=7307 history=0 tie=0 shared_blocks=645 fresh_s=1.859758996 reuse_s=1.737850006
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=projected strategy=dictionary loss=pairwise
+users=7307 items=3312 models=1 k=3
+applied=7301 history=0 tie=6 shared_blocks=645 fresh_s=0.714874997 reuse_s=0.596752001
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=8.6736173798840355e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=1
+applied=7080 history=0 tie=227 shared_blocks=645 fresh_s=0.124688000 reuse_s=0.110866996
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=5.2041704279304213e-18 ranks=7307 changed_ranks=0
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=fresh traversal=auto solver=hull strategy=dictionary loss=rmse
+users=7307 items=3312 models=1 k=10
+applied=7307 history=0 tie=0 shared_blocks=645 fresh_s=1.900963998 reuse_s=1.621605002
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=1.0408340855860843e-17 ranks=7307 changed_ranks=0

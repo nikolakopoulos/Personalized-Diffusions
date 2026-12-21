@@ -129,3 +129,18 @@ With positive curvature the exact step is $\min(x_i,(g_i-g_j)/(2v^\top Gv))$. A 
 The library [chooses the layout](../src/optimization/fit.c) using the same rule as projected gradient. When $s<\min(r,d)$ the [transfer kernel](../src/optimization/hull.c) uses the walk Gram $G$ and the profiles $B$. Otherwise it uses the explicit design $Z=XB$, $Q=Z^\top Z$, and identity vertices in profile coordinates. The curvature is then $(e_j-e_i)^\top Q(e_j-e_i)=v^\top Gv$. This keeps the dense solve at most 30-dimensional even for long walks.
 
 The internal target is an absolute gap of $5\times10^{-13}$. The library recomputes $\theta=Bx$, checks nonnegativity and unit mass to $10^{-12}$, and tests the gap again at $10^{-12}$. The reduced check uses $B^\top(2G\theta+b)$. The explicit check uses $2Z^\top(X\theta-y)$ from the returned walk weights. A failed check, nonfinite arithmetic, stalled transfer or unresolved gap after 4,096 transfers discards that attempt and restarts projected gradient from uniform weights. The [diagnostics](../DATA.md#fit-diagnostics) identify the returned solver and the work done before a retry.
+
+## 10. Reuse training walks
+
+Suppose the training history is a set $H$ of $h$ items, the validation target is $v$ outside $H$, and test scoring uses exactly $H \cup \{v\}$. Write $p_k$ for the training walk, $d_k=(P^\top)^k e_v$ for the walk from the added item and $T$ for the ordered test candidate selector. The updated seed is $(h p_0+e_v)/(h+1)$. Linearity at every step, including zero, gives
+
+$$
+s_{\rm test}=\frac{h}{h+1}\sum_{k=0}^K \theta_k T p_k
+             +\frac{1}{h+1}\sum_{k=0}^K \theta_k T d_k .
+$$
+
+The [paired call](library.md#fit-and-score-paired-queries) checks membership against the seeded training state and rejects duplicates in the test history. Equal cardinality and membership in the union then prove the set equality regardless of input order. The optimizer receives exactly the original validation design. A separate buffer gathers $T p_k$ while that walk is live. Only after fitting does the scorer apply the learned weights to the two terms.
+
+The CLI packs full groups of eight by validation target, keeps the unfilled groups in user order and restores the original row indices on output. If every query in a group qualifies and shares $v$, one scalar walk supplies $d_k$ to all of them. Their histories, candidates and weights remain separate. Mixed groups use the batched kernel, with ordinary test seeds for incompatible histories. No response is retained across batches or models.
+
+Floating-point addition can move a score across the target. If any different item lies within $2\times10^{-12}$ of the target, the scorer reruns the original test batch and replaces the affected rows. This absolute threshold is a heuristic for deciding when to recompute. Ranking still counts every negative with a score greater than or equal to the target. Use fresh walks when identical arithmetic is required. The [benchmark](../benchmark/README.md#training-walk-reuse) checks ranks before and after text output.

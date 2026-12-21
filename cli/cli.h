@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 // The CLI follows the evaluation protocol of the original Yahoo example.
-enum { TOP_N = 10, VALIDATION_STEP = 6 };
+enum { TOP_N = 10, VALIDATION_STEP = 6, CHUNK = 8 };
 
 typedef struct {
     char *input_dir;
@@ -25,7 +25,7 @@ typedef struct {
     perdif_traversal traversal;
     size_t k, user_threads, total_threads;
     size_t input_threads; // Zero when omitted. One caller loads inputs by default.
-    bool selection, save_scores, reference, diagnostics;
+    bool selection, save_scores, reference, diagnostics, reuse_walks;
     bool cache_inputs, profile;
 } options_t;
 
@@ -71,6 +71,7 @@ void write_results(const options_t *options, const dataset_t *data, const result
                    size_t workers);
 void ensure_directory(const char *path);
 
+size_t *reuse_order(const dataset_t *data);
 double seconds(void);
 
 // Parsed text, before model normalization. Histories omit the weights.

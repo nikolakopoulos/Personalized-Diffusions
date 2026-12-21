@@ -80,15 +80,20 @@ def check_cache(log, models, inputs, cold):
             raise ValueError(f"expected {count} {name} cache '{action}' messages, got {messages}")
 
 
-def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=False, scores=False):
+def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=False, scores=False,
+           solver="hull", max_walk=3, pairwise=False, reuse=False):
     loaders = INPUT_THREADS.get(mode)
     inputs = mode != "candidates"
     traversal = "auto" if loaders else mode
     if not inputs:
         traversal = "push"
     cmd = [binary, f"-input_dir={data}", f"-output_dir={dest}", f"-cache_dir={cache}",
-           f"-usr_threads={threads}", "-strategy=dictionary", "-max_walk=3", "-solver=hull",
+           f"-usr_threads={threads}", "-strategy=dictionary", f"-max_walk={max_walk}", f"-solver={solver}",
            f"-traversal={traversal}"]
+    if pairwise:
+        cmd.append("-bpr_fit")
+    if reuse:
+        cmd.append("-reuse_walks")
     if inputs:
         cmd.append("-cache_inputs")
     if loaders:
@@ -112,9 +117,12 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
     workers = min(threads, 1024, (int(meta["users"]) + 7) // 8)
     if int(compute[1]) != workers:
         raise ValueError(f"expected {workers} workers, saw {compute[1]}")
-    expected = dict(kernels="batch", strategy="dictionary", solver="hull", loss="rmse",
-                    max_walk="3", workers=compute[1], traversal=traversal,
+    expected = dict(kernels="batch", strategy="dictionary", solver=solver,
+                    loss="pairwise" if pairwise else "rmse",
+                    max_walk=str(max_walk), workers=compute[1], traversal=traversal,
                     diagnostics="0", save_vals=str(int(scores)))
+    if meta.pop("reuse_walks", "0") != str(int(reuse)):
+        raise ValueError("incorrect walk reuse mode")
     if loaders:
         expected["input_threads"] = str(loaders)
     if not expected.items() <= meta.items() or meta.get("cache_inputs", "0") != str(int(inputs)):
@@ -130,6 +138,14 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
         meta.pop("cache_inputs", None)
     if profile:
         times = read_profile(proc.stdout, loaders)
+        if reuse:
+            lines = re.findall(r"^Reuse applied=(\d+) history=(\d+) tie=(\d+)$", proc.stdout, re.M)
+            if len(lines) != 1 or times["score"] != 0:
+                raise ValueError("expected one fused fit and score profile with reuse counters")
+            counts = dict(zip(("applied", "history", "tie"), map(int, lines[0])))
+            if sum(counts.values()) != models * int(meta["users"]):
+                raise ValueError("inconsistent walk reuse counts")
+            times["reuse"] = counts
     else:
         times = dict(input_s=float(load[1]), compute_s=float(compute[2]), wall_s=wall)
     return meta, workers, metrics, times

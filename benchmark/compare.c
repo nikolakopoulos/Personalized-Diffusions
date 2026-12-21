@@ -9,7 +9,7 @@
 
 #include "cli.h"
 
-enum { BLOCK = 8 };
+enum { BLOCK = CHUNK };
 
 typedef struct {
     double *theta, *mu, *scores;
@@ -19,6 +19,8 @@ typedef struct {
     perdif_metrics metrics;
     perdif_projection projection;
     double fit_s, score_s, walk_s;
+    bool reuse;
+    size_t applied, history, tie, shared_blocks;
 } run_t;
 
 static void check(perdif_status status) {
@@ -50,10 +52,27 @@ static void measure(run_t *run, const perdif_model *model, const options_t *o,
         return;
     }
 
+    if (run->reuse) {
+        perdif_reuse_status reuse[BLOCK];
+        check(perdif_fit_score_batch(model, workspace, train, test, n, o->strategy, o->loss,
+                                     run->theta, run->mu, run->scores, run->solver,
+                                     run->projection, NULL, NULL, reuse));
+        run->fit_s += seconds() - start;
+        bool shared = n > 1;
+        for (size_t u = 0; u < n; ++u) {
+            shared &= reuse[u] != PERDIF_REUSE_HISTORY &&
+                      train[u].candidates.ids[0] == train[0].candidates.ids[0];
+            run->applied += reuse[u] == PERDIF_REUSE_APPLIED;
+            run->history += reuse[u] == PERDIF_REUSE_HISTORY;
+            run->tie += reuse[u] == PERDIF_REUSE_TIE;
+        }
+        run->shared_blocks += shared;
+        return;
+    }
     if (run->solver == PERDIF_SOLVER_HULL)
         check(perdif_fit_batch_with_solver(model, workspace, train, n, o->strategy, o->loss,
                                            run->theta, run->mu, run->solver, run->projection,
-                                           run->diagnostics, run->info));
+                                           o->diagnostics ? run->diagnostics : NULL, run->info));
     else if (workspace)
         check(perdif_fit_batch_ex(model, workspace, train, n, o->strategy, o->loss,
                                   run->theta, run->mu, run->projection,
@@ -142,10 +161,11 @@ static void compare_hull(run_t runs[2], size_t u, size_t width, hull_check *stat
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-help") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            puts("Usage: perdif_compare {learn|mselect|projection|hull|traversal} [options]\n"
+            puts("Usage: perdif_compare {learn|mselect|projection|hull|traversal|reuse} [options]\n"
                  "Compare scalar and batch results at full precision on one calling thread.\n"
                  "projection compares two batch fits with diagnostics, baseline vs auto or reuse.\n"
                  "hull compares projected and hull batch fits, allowing rank changes.\n"
+                 "reuse compares fresh test scoring with paired training and scoring.\n"
                  "traversal compares text push against the same solver with -traversal=auto\n"
                  "or pull, optionally using -cache_dir=PATH -cache_inputs and -solver=hull.\n"
                  "Data: -dataset=NAME -input_dir=PATH -cache_dir=PATH -max_walk=K\n"
@@ -153,20 +173,23 @@ int main(int argc, char **argv) {
                  "Fit options: -strategy={single-best|free|dictionary|ppr|hk} -bpr_fit\n"
                  "Example: perdif_compare projection -strategy=dictionary -max_walk=3\n"
                  "Except in hull mode, changed ranks or absolute errors above 1e-8 fail.\n"
-                 "Traversal uses a tighter 1e-12 tolerance.");
+                 "Traversal and reuse check scores to 1e-12. Reuse requires identical fits.");
             return EXIT_SUCCESS;
         }
     }
     bool projection = argc >= 2 && !strcmp(argv[1], "projection");
     bool hull = argc >= 2 && !strcmp(argv[1], "hull");
     bool traversal = argc >= 2 && !strcmp(argv[1], "traversal");
-    if (argc < 2 || (!projection && !hull && !traversal && strcmp(argv[1], "learn") &&
+    bool reuse = argc >= 2 && !strcmp(argv[1], "reuse");
+    if (argc < 2 || (!projection && !hull && !traversal && !reuse && strcmp(argv[1], "learn") &&
                      strcmp(argv[1], "mselect")))
-        fail("Usage: perdif_compare {learn|mselect|projection|hull|traversal} [options]");
+        fail("Usage: perdif_compare {learn|mselect|projection|hull|traversal|reuse} [options]");
     bool selection = !strcmp(argv[1], "mselect");
     options_t o = parse_options(argc - 1, argv + 1, selection);
-    if (o.solver_name && !traversal)
-        fail("-solver only applies to perdif_learn and perdif_compare traversal");
+    if (o.solver_name && !traversal && !reuse)
+        fail("-solver only applies to perdif_learn and perdif_compare traversal or reuse");
+    if (o.reuse_walks || (reuse && o.reference))
+        fail("Use perdif_compare reuse without -reuse_walks or -reference");
     if (traversal && o.reference)
         fail("Traversal checks need batched kernels");
     if (traversal && !o.traversal_name) {
@@ -200,13 +223,22 @@ int main(int argc, char **argv) {
             if (strcmp(reference.models[m].name, data.models[m].name))
                 fail("Item model names differ from text");
     }
+    size_t *order = reuse ? reuse_order(&data) : NULL;
     size_t width = selection ? data.train.count : data.test.count;
     size_t rows = selection ? o.k + 1 : 1;
     run_t runs[2] = {{.projection = PERDIF_PROJECTION_BASELINE}, {.projection = o.projection}};
     hull_check stats = {0};
-    if (traversal) {
+    if (reuse || traversal) {
         runs[0].projection = o.projection;
         runs[0].solver = runs[1].solver = o.solver;
+    }
+    if (reuse) {
+        runs[1].reuse = true;
+        printf("reference=fresh traversal=%s solver=%s strategy=%s loss=%s\n",
+               o.traversal_name ? o.traversal_name : "push", o.solver_name ? o.solver_name : "projected",
+               o.strategy_name, o.loss == PERDIF_PAIRWISE ? "pairwise" : "rmse");
+    }
+    if (traversal) {
         if (o.input_threads)
             printf("reference_input_threads=1 input_threads=%zu cache_inputs=%d\n",
                    o.input_threads, o.cache_inputs);
@@ -225,7 +257,7 @@ int main(int argc, char **argv) {
             runs[i].mu = allocate(product(BLOCK, o.k), sizeof(double));
         }
     }
-    bool both_batched = traversal || o.diagnostics;
+    bool both_batched = traversal || reuse || o.diagnostics;
     double *catalog = selection || both_batched ? NULL : allocate(data.n_items, sizeof(double));
     perdif_workspace *workspace[2] = {NULL, NULL};
     if (both_batched)
@@ -244,9 +276,10 @@ int main(int argc, char **argv) {
                 const dataset_t *input = traversal && !i ? &reference : &data;
                 perdif_query train[BLOCK], test[BLOCK];
                 for (size_t u = 0; u < n; ++u) {
-                    train[u] = query(&input->train, from + u);
+                    size_t user = order ? order[from + u] : from + u;
+                    train[u] = query(&input->train, user);
                     if (!selection)
-                        test[u] = query(&input->test, from + u);
+                        test[u] = query(&input->test, user);
                 }
                 measure(&runs[i], input->models[m].model, &o, train, test, n,
                         workspace[i], catalog);
@@ -302,6 +335,11 @@ int main(int argc, char **argv) {
                    runs[i].metrics.hr / ranks, runs[i].metrics.arhr / ranks,
                    runs[i].metrics.ndcg / ranks);
         printf("max_abs_theta=%.17g max_abs_mu=%.17g\n", theta, mu);
+    } else if (reuse) {
+        printf("applied=%zu history=%zu tie=%zu shared_blocks=%zu fresh_s=%.9f reuse_s=%.9f\n",
+               runs[1].applied, runs[1].history, runs[1].tie, runs[1].shared_blocks,
+               runs[0].fit_s + runs[0].score_s, runs[1].fit_s);
+        printf("max_abs_theta=%.17g max_abs_mu=%.17g\n", theta, mu);
     } else if (selection)
         printf("reference_walk_s=%.9f batch_walk_s=%.9f\n", runs[0].walk_s, runs[1].walk_s);
     else {
@@ -314,6 +352,7 @@ int main(int argc, char **argv) {
 
     perdif_workspace_free(workspace[0]);
     perdif_workspace_free(workspace[1]);
+    free(order);
     free(catalog);
     for (size_t i = 0; i < 2; ++i) {
         free(runs[i].scores);
@@ -328,6 +367,8 @@ int main(int argc, char **argv) {
     free(o.legacy_test);
     if (hull)
         return EXIT_SUCCESS;
+    if (reuse)
+        return changed || theta != 0 || mu != 0 || scores > 1e-12 ? EXIT_FAILURE : EXIT_SUCCESS;
     if (traversal)
         return changed || theta > 1e-12 || mu > 1e-12 || scores > 1e-12 ? EXIT_FAILURE : EXIT_SUCCESS;
     if (projection && (stops || objective > 1e-10 || gap > 1e-10 || change > 1e-12 ||

@@ -69,6 +69,7 @@ static void add_metrics(perdif_metrics *sum, perdif_metrics m) {
 
 typedef struct {
     double fit, score, evaluate;
+    size_t applied, history, tie;
 } timings_t;
 
 // Accumulate validation metrics in fixed blocks of users. Their boundaries
@@ -78,17 +79,45 @@ typedef struct {
     const dataset_t *data;
     result_t *results;
     size_t blocks, workers;
+    const size_t *order;
     atomic_size_t *next;
     timings_t times;
 } worker_t;
 
-// Query order and block boundaries are identical for both kernel choices.
-enum { CHUNK = 8 };
+// Pack complete batches with the same validation target. Keep leftover
+// users in input order, including the original partial batch at the end.
+size_t *reuse_order(const dataset_t *data) {
+    typedef struct { size_t next, count; } bucket;
+    bucket *items = allocate(data->n_items, sizeof(*items));
+    size_t *order = allocate(data->n_users, sizeof(*order));
+    size_t end = data->n_users - data->n_users % CHUNK;
+    for (size_t u = 0; u < end; ++u)
+        items[data->train.candidates[u][0]].count++;
+    size_t tail = 0;
+    for (size_t i = 0; i < data->n_items; ++i) {
+        items[i].next = tail;
+        items[i].count -= items[i].count % CHUNK;
+        tail += items[i].count;
+    }
+    for (size_t u = 0; u < data->n_users; ++u) {
+        bucket *b = items + data->train.candidates[u][0];
+        if (b->count) {
+            order[b->next++] = u;
+            --b->count;
+        } else {
+            order[tail++] = u;
+        }
+    }
+    free(items);
+    return order;
+}
 
-static void queries(perdif_query *q, const split_t *split, size_t from, size_t count) {
+static void queries(perdif_query *q, const split_t *split, size_t from, size_t count,
+                    const size_t *order) {
     for (size_t j = 0; j < count; ++j) {
-        q[j].history = history(split, from + j);
-        q[j].candidates = (perdif_items){split->candidates[from + j], split->count};
+        size_t user = order ? order[from + j] : from + j;
+        q[j].history = history(split, user);
+        q[j].candidates = (perdif_items){split->candidates[user], split->count};
     }
 }
 
@@ -99,7 +128,7 @@ static void validate(worker_t *w, size_t m, size_t from, size_t count, size_t bl
     const split_t *train = &w->data->train;
     perdif_query q[CHUNK];
     double start = w->options->profile ? seconds() : 0;
-    queries(q, train, from, count);
+    queries(q, train, from, count, NULL);
     if (workspace)
         check(perdif_walks_batch(model->model, workspace, q, count, walks), model, from);
     else
@@ -126,8 +155,44 @@ static void validate(worker_t *w, size_t m, size_t from, size_t count, size_t bl
         w->times.evaluate += seconds() - start;
 }
 
+// Paired batches are grouped by validation target. Fit into private storage
+// and return parameters and optional diagnostics in the original user order.
+static void learn_paired(worker_t *w, size_t m, size_t from, size_t count,
+                         perdif_workspace *workspace, double *scores, double *parameters) {
+    const options_t *o = w->options;
+    const item_model_t *model = &w->data->models[m];
+    result_t *result = &w->results[m];
+    perdif_query train[CHUNK], test[CHUNK];
+    perdif_diagnostics diagnostics[CHUNK];
+    perdif_solver_info solvers[CHUNK];
+    perdif_reuse_status reuse[CHUNK];
+    double *theta = parameters, *mu = parameters + CHUNK * (o->k + 1);
+    queries(train, &w->data->train, from, count, w->order);
+    queries(test, &w->data->test, from, count, w->order);
+    check(perdif_fit_score_batch(model->model, workspace, train, test, count, o->strategy,
+                                 o->loss, theta, mu, scores, o->solver, o->projection,
+                                 result->diagnostics ? diagnostics : NULL,
+                                 result->solver_info ? solvers : NULL, o->profile ? reuse : NULL),
+          model, w->order[from]);
+    for (size_t j = 0; j < count; ++j) {
+        size_t u = w->order[from + j];
+        memcpy(result->theta + u * (o->k + 1), theta + j * (o->k + 1),
+               (o->k + 1) * sizeof(*theta));
+        memcpy(result->mu + u * o->k, mu + j * o->k, o->k * sizeof(*mu));
+        if (result->diagnostics)
+            result->diagnostics[u] = diagnostics[j];
+        if (result->solver_info)
+            result->solver_info[u] = solvers[j];
+        if (o->profile) {
+            w->times.applied += reuse[j] == PERDIF_REUSE_APPLIED;
+            w->times.history += reuse[j] == PERDIF_REUSE_HISTORY;
+            w->times.tie += reuse[j] == PERDIF_REUSE_TIE;
+        }
+    }
+}
+
 static void learn(worker_t *w, size_t m, size_t from, size_t count,
-                  perdif_workspace *workspace, double *scores, double *catalog) {
+                  perdif_workspace *workspace, double *scores, double *scratch) {
     const options_t *o = w->options;
     const item_model_t *model = &w->data->models[m];
     const split_t *train = &w->data->train, *test = &w->data->test;
@@ -136,12 +201,14 @@ static void learn(worker_t *w, size_t m, size_t from, size_t count,
     double *mu = result->mu + from * o->k;
     perdif_query q[CHUNK];
     double start = w->options->profile ? seconds() : 0;
-    queries(q, train, from, count);
+    if (!o->reuse_walks)
+        queries(q, train, from, count, NULL);
 
-    // Fit on R, then start a fresh walk on R_full, including validation.
-    if (workspace) {
-        perdif_diagnostics *diag = result->diagnostics ? result->diagnostics + from : NULL;
-        perdif_solver_info *info = result->solver_info ? result->solver_info + from : NULL;
+    perdif_diagnostics *diag = result->diagnostics ? result->diagnostics + from : NULL;
+    perdif_solver_info *info = result->solver_info ? result->solver_info + from : NULL;
+    if (o->reuse_walks) {
+        learn_paired(w, m, from, count, workspace, scores, scratch);
+    } else if (workspace) {
         check(perdif_fit_batch_with_solver(model->model, workspace, q, count, o->strategy,
                                            o->loss, theta, mu, o->solver, o->projection, diag, info),
               model, from);
@@ -154,24 +221,29 @@ static void learn(worker_t *w, size_t m, size_t from, size_t count,
         w->times.fit += end - start;
         start = end;
     }
-    if (workspace) {
-        queries(q, test, from, count);
-        check(perdif_score_batch(model->model, workspace, q, count, theta, scores), model, from);
-    } else {
-        check(perdif_score(model->model, history(test, from), o->k, theta, catalog), model, from);
-        for (size_t i = 0; i < test->count; ++i)
-            scores[i] = catalog[test->candidates[from][i]];
+    if (!o->reuse_walks) {
+        if (workspace) {
+            queries(q, test, from, count, NULL);
+            check(perdif_score_batch(model->model, workspace, q, count, theta, scores), model, from);
+        } else {
+            check(perdif_score(model->model, history(test, from), o->k, theta, scratch), model, from);
+            for (size_t i = 0; i < test->count; ++i)
+                scores[i] = scratch[test->candidates[from][i]];
+        }
+        if (o->profile) {
+            double end = seconds();
+            w->times.score += end - start;
+            start = end;
+        }
     }
-    if (o->profile) {
-        double end = seconds();
-        w->times.score += end - start;
-        start = end;
-    }
-    for (size_t j = 0; j < count; ++j)
+    for (size_t j = 0; j < count; ++j) {
+        size_t u = w->order ? w->order[from + j] : from + j;
         check(perdif_evaluate(scores + j * test->count, test->count, TOP_N,
-                              &result->metrics[from + j]), model, from + j);
-    if (result->scores)
-        memcpy(result->scores + from * test->count, scores, count * test->count * sizeof(double));
+                              &result->metrics[u]), model, u);
+        if (result->scores)
+            memcpy(result->scores + u * test->count, scores + j * test->count,
+                   test->count * sizeof(double));
+    }
     if (o->profile)
         w->times.evaluate += seconds() - start;
 }
@@ -185,7 +257,13 @@ static void *run_worker(void *arg) {
     size_t chunk = o->reference ? 1 : CHUNK;
     size_t row = o->selection ? product(o->k + 1, data->train.count) : data->test.count;
     double *scores = allocate(product(chunk, row), sizeof(double));
-    double *catalog = o->reference && !o->selection ? allocate(data->n_items, sizeof(double)) : NULL;
+    // The scalar path scores the whole catalog. Paired fitting instead
+    // needs one block of weights and continuation probabilities.
+    double *scratch = NULL;
+    if (o->reference && !o->selection)
+        scratch = allocate(data->n_items, sizeof(double));
+    else if (o->reuse_walks)
+        scratch = allocate(product(CHUNK * 2, o->k + 1), sizeof(double));
     perdif_workspace *workspace = NULL;
     if (!o->reference) {
         perdif_status status = perdif_workspace_create(&workspace, data->n_items, o->k);
@@ -210,11 +288,11 @@ static void *run_worker(void *arg) {
             if (o->selection)
                 validate(w, m, u, n, b, workspace, scores);
             else
-                learn(w, m, u, n, workspace, scores, catalog);
+                learn(w, m, u, n, workspace, scores, scratch);
         }
     }
     perdif_workspace_free(workspace);
-    free(catalog);
+    free(scratch);
     free(scores);
     ((worker_t *)arg)->times = w->times;
     return NULL;
@@ -240,6 +318,9 @@ static timings_t execute(worker_t plan) {
         total.fit += workers[i].times.fit;
         total.score += workers[i].times.score;
         total.evaluate += workers[i].times.evaluate;
+        total.applied += workers[i].times.applied;
+        total.history += workers[i].times.history;
+        total.tie += workers[i].times.tie;
     }
     free(workers);
     free(threads);
@@ -295,7 +376,10 @@ int run_command(int argc, char **argv, bool selection) {
     worker_t plan = {.options = &args, .data = &data, .results = out,
                      .blocks = blocks, .workers = workers};
     start = seconds();
+    size_t *order = args.reuse_walks ? reuse_order(&data) : NULL;
+    plan.order = order;
     timings_t times = execute(plan);
+    free(order);
     if (selection)
         reduce_validation(plan);
     double elapsed = seconds() - start;
@@ -308,6 +392,8 @@ int run_command(int argc, char **argv, bool selection) {
                times.score, times.evaluate, data.candidate_profile.source,
                data.candidate_profile.payload, data.candidate_profile.validation,
                data.split_workers, data.candidate_profile.checksum_workers);
+    if (args.profile && args.reuse_walks)
+        printf("Reuse applied=%zu history=%zu tie=%zu\n", times.applied, times.history, times.tie);
     write_results(&args, &data, out, workers);
     for (size_t i = 0; i < data.n_models; ++i) {
         free(out[i].theta);
