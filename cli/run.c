@@ -152,7 +152,7 @@ static void validate(worker_t *w, size_t m, size_t from, size_t count, size_t bl
     size_t k = w->options->k;
     const item_model_t *model = &w->data->models[m];
     const split_t *train = &w->data->train;
-    perdif_query q[CHUNK];
+    perdif_query q[MAX_CHUNK];
     double start = w->options->profile ? seconds() : 0;
     queries(q, train, from, count, NULL);
     if (workspace)
@@ -188,11 +188,11 @@ static void learn_paired(worker_t *w, size_t m, size_t from, size_t count,
     const options_t *o = w->options;
     const item_model_t *model = &w->data->models[m];
     result_t *result = &w->results[m];
-    perdif_query train[CHUNK], test[CHUNK];
-    perdif_diagnostics diagnostics[CHUNK];
-    perdif_solver_info solvers[CHUNK];
-    perdif_reuse_status reuse[CHUNK];
-    double *theta = parameters, *mu = parameters + CHUNK * (o->k + 1);
+    perdif_query train[MAX_CHUNK], test[MAX_CHUNK];
+    perdif_diagnostics diagnostics[MAX_CHUNK];
+    perdif_solver_info solvers[MAX_CHUNK];
+    perdif_reuse_status reuse[MAX_CHUNK];
+    double *theta = parameters, *mu = parameters + MAX_CHUNK * (o->k + 1);
     queries(train, &w->data->train, from, count, w->order);
     queries(test, &w->data->test, from, count, w->order);
     perdif_diagnostics *diag = result->diagnostics ? diagnostics : NULL;
@@ -231,7 +231,7 @@ static void learn(worker_t *w, size_t m, size_t from, size_t count,
     result_t *result = &w->results[m];
     double *theta = result->theta + from * (o->k + 1);
     double *mu = result->mu + from * o->k;
-    perdif_query q[CHUNK];
+    perdif_query q[MAX_CHUNK];
     double start = w->options->profile ? seconds() : 0;
     if (!o->reuse_walks)
         queries(q, train, from, count, NULL);
@@ -321,13 +321,20 @@ static void release_tile(worker_t *w, const tile_job *job, shared_tile *slot) {
     w->tile = NULL;
 }
 
+// Pass up to 16 queries to wide workspaces. Smaller workspaces split the
+// requests internally. Keep the original eight-user scheduling units otherwise.
+size_t batch_chunk(const options_t *o, size_t nodes) {
+    return o->batch_width == MAX_CHUNK || (!o->batch_width && nodes <= 512) ? MAX_CHUNK : CHUNK;
+}
+
 static void *run_worker(void *arg) {
     // Keep counters local through the hot loop. Publish once before join.
     worker_t local = *(worker_t *)arg;
     worker_t *w = &local;
     const dataset_t *data = w->data;
     const options_t *o = w->options;
-    size_t chunk = o->reference ? 1 : CHUNK;
+    size_t group = batch_chunk(o, data->n_items);
+    size_t chunk = o->reference ? 1 : group;
     size_t row = o->selection ? product(o->k + 1, data->train.count) : data->test.count;
     double *scores = allocate(product(chunk, row), sizeof(double));
     // The scalar path scores the whole catalog. Paired fitting instead
@@ -336,15 +343,17 @@ static void *run_worker(void *arg) {
     if (o->reference && !o->selection)
         scratch = allocate(data->n_items, sizeof(double));
     else if (o->reuse_walks)
-        scratch = allocate(product(CHUNK * 2, o->k + 1), sizeof(double));
+        scratch = allocate(product(MAX_CHUNK * 2, o->k + 1), sizeof(double));
     perdif_workspace *workspace = NULL;
     if (!o->reference) {
-        perdif_status status = perdif_workspace_create(&workspace, data->n_items, o->k);
+        perdif_status status = perdif_workspace_create_ex(&workspace, data->n_items, o->k,
+                                                          o->batch_width, o->push_kernel,
+                                                          o->pull_kernel);
         if (status != PERDIF_OK)
             fail("Cannot create worker workspace: %s", perdif_strerror(status));
     }
     size_t tasks = product(w->blocks, data->n_models);
-    size_t chunks = 1 + (data->n_users - 1) / CHUNK;
+    size_t chunks = 1 + (data->n_users - 1) / group;
     for (;;) {
         size_t task = atomic_fetch_add_explicit(w->next, 1, memory_order_relaxed);
         if (task >= tasks)
@@ -372,8 +381,8 @@ static void *run_worker(void *arg) {
             if (job->seeds.count)
                 acquire_tile(w, m, job, workspace, slot);
         } else {
-            from = (b * chunks / w->blocks) * CHUNK;
-            end = ((b + 1) * chunks / w->blocks) * CHUNK;
+            from = (b * chunks / w->blocks) * group;
+            end = ((b + 1) * chunks / w->blocks) * group;
             if (end > data->n_users)
                 end = data->n_users;
         }
@@ -458,7 +467,7 @@ int run_command(int argc, char **argv, bool selection) {
     double start = seconds();
     dataset_t data = load_dataset(&args);
     printf("Input time: %.6f sec\n", seconds() - start);
-    size_t chunks = 1 + (data.n_users - 1) / CHUNK;
+    size_t chunks = 1 + (data.n_users - 1) / batch_chunk(&args, data.n_items);
     size_t blocks = chunks < 1024 ? chunks : 1024;
     size_t limit = args.total_threads ? product(blocks, data.n_models) : blocks;
     size_t workers = args.total_threads ? args.total_threads : args.user_threads;

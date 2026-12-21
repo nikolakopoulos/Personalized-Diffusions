@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 // The CLI follows the evaluation protocol of the original Yahoo example.
-enum { TOP_N = 10, VALIDATION_STEP = 6, CHUNK = 8 };
+enum { TOP_N = 10, VALIDATION_STEP = 6, CHUNK = 8, MAX_CHUNK = 16 };
 
 typedef struct {
     char *input_dir;
@@ -18,6 +18,9 @@ typedef struct {
     const char *solver_name; // NULL when the default solver was implicit.
     const char *projection_name;
     const char *traversal_name;
+    const char *width_name, *push_name, *pull_name;
+    size_t batch_width;
+    perdif_kernel push_kernel, pull_kernel;
     perdif_strategy strategy;
     perdif_loss loss;
     perdif_solver solver;
@@ -72,6 +75,7 @@ void write_results(const options_t *options, const dataset_t *data, const result
                    size_t workers);
 void ensure_directory(const char *path);
 
+size_t batch_chunk(const options_t *options, size_t nodes);
 size_t *reuse_order(const dataset_t *data);
 double seconds(void);
 

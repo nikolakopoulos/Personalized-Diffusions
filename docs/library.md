@@ -85,7 +85,28 @@ if (status == PERDIF_OK)
 perdif_workspace_free(work);
 ```
 
-Keep the same user order in `train` and `test`. Reuse the workspace for further calls before freeing it. Internally the library processes up to eight queries at a time. Training storage is created on demand and reused while the candidate count, strategy and loss stay the same. Share model data freely. Keep workspaces and outputs private to each caller. On any error discard the outputs of that call. The workspace remains reusable.
+Keep the same user order in `train` and `test`. Reuse the workspace for further calls before freeing it. This constructor processes up to eight queries at a time. Training storage is created on demand and reused while the candidate count, strategy and loss stay the same. Share model data freely. Keep workspaces and outputs private to each caller. On any error discard the outputs of that call. The workspace remains reusable.
+
+### Configure batched propagation
+
+Version 1.7 adds `perdif_workspace_create_ex`. Use `find_package(PerDif 1.7 CONFIG REQUIRED)` for installed builds. Replace the workspace creation in the example above with the following to use adaptive widths, automatic push and portable pull.
+
+```c
+perdif_workspace *work = NULL;
+perdif_status status = perdif_workspace_create_ex(
+    &work, perdif_model_size(model), k, 0,
+    PERDIF_KERNEL_AUTO, PERDIF_KERNEL_PORTABLE);
+```
+
+Choose a fixed capacity *c* of 1, 4, 8 or 16, or pass zero. With zero, the [adaptive policy](method.md#12-select-a-width-and-kernel) sets *c* to 8 or 16 and narrows partially occupied groups. A single query always uses scalar push. The original constructor selects eight and `PERDIF_KERNEL_AUTO` for both directions. The two walk states together reserve *2 × c × m* doubles per workspace. Fitting adds *c × (K + 1) × r* doubles for training probabilities plus one reusable optimizer.
+
+| Policy | Eight-lane propagation |
+| --- | --- |
+| `PERDIF_KERNEL_PORTABLE` | C loops, including any vectorization by the compiler. |
+| `PERDIF_KERNEL_NATIVE` | Select the best available explicit kernel for this CPU, with portable fallback. |
+| `PERDIF_KERNEL_AUTO` | Use NEON on large, sparsely active pushes. Use portable C elsewhere, including pull. |
+
+The policies are independent of the [traversal](#choose-a-traversal) on the model. Widths 1, 4 and 16 use portable C. `perdif_sparse_backend()` returns a static string indicating what `NATIVE` can use (`neon`, `avx2`, `avx512` or `portable`). The NEON kernel uses fused multiply-add. Rounding can differ across CPUs and compiler flags. To disable explicit intrinsics for both propagation and projection, configure CMake with `-DPERDIF_DISABLE_SIMD=ON` or run `make clean` then `make PERDIF_DISABLE_SIMD=1`.
 
 ### Fit and score paired queries
 
@@ -106,7 +127,7 @@ The fitting inputs, outputs and optional diagnostic records follow `perdif_fit_b
 | `PERDIF_REUSE_HISTORY` | The history is valid but differs from that update. The scorer starts from the complete test history. |
 | `PERDIF_REUSE_TIE` | A distinct candidate is within `2e-12` of the target. The scorer returns fresh scores for the row. |
 
-An invalid history still fails the call. The [derivation](method.md#10-reuse-training-walks) explains the roundoff safeguard. The paired workspace allocates an extra *8 × (K + 1) × s* doubles on demand. It retains capacity for the current test width and never reuses probabilities across calls. Query order is preserved. Grouping users with the same validation target in blocks of eight lets the library diffuse that item just once per eligible block. The CLI does this automatically with `-reuse_walks`.
+An invalid history still fails the call. The [derivation](method.md#10-reuse-training-walks) explains the roundoff safeguard. The paired workspace allocates an extra *c × (K + 1) × s* doubles on demand. It retains capacity for the current test width and never reuses probabilities across calls. Query order is preserved. Grouping users with the same validation target in blocks of capacity *c* lets the library diffuse that item just once per eligible block. The CLI groups by eight with `-reuse_walks`, so a 16-lane block may span two groups.
 
 ### Share a tile across calls
 

@@ -44,6 +44,18 @@ The extra checksum workers need a candidate cache entry with plausible dimension
 
 Each split has its own history marks. After joining all input threads, the learner reports candidate errors in validation-then-test order. It publishes candidate and history caches only after both splits pass. The model cache is independent. Parallel validation uses one extra array of `size_t` marks per additional split reader, with one entry per item.
 
+### Choose batch width and kernels
+
+Both commands accept these options in batch mode. Omit them with `-reference`.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `-batch_width=1\|4\|8\|16\|auto` | `8` | Number of queries propagated together. With `auto` the workspace chooses a capacity from graph size and cache, then narrows each partial group. |
+| `-push_kernel=auto\|portable\|native` | `auto` | Choose how to scatter contributions from active rows. |
+| `-pull_kernel=auto\|portable\|native` | `auto` | Choose how to gather incoming contributions. Requires `-traversal=pull` or `auto` for pull to run. |
+
+The [kernel policies](docs/library.md#configure-batched-propagation) apply to eight-lane steps. Width one keeps the batch fitting code and uses scalar push. To reproduce the portable eight-lane path, set `-batch_width=8 -push_kernel=portable -pull_kernel=portable`. A larger width uses more state per worker. Tile size limits stored seed responses independently of batch width.
+
 ## Inputs
 
 | Path | Contents | Used by |
@@ -116,6 +128,8 @@ For a complete six-item example with expected predictions, see [the command-line
 Both programs create their output directory and its subdirectories as needed. Each completed run writes a two-column metadata file, `learn.tsv` or `mselect.tsv`. It records the input path, dimensions, candidate counts, maximum walk length, evaluation cutoff, worker count, score-saving option and model order. The learner also records the test path, strategy and loss. Paths and names escape backslashes, tabs and line breaks as `\\`, `\t`, `\r` and `\n`.
 
 The `kernels` entry is `batch` by default or `reference` when `-reference` selects the scalar implementation. Runs with `-cache_dir` record the cache path as `cache_dir`. Enabling `-cache_inputs` adds `cache_inputs=1`. An explicit `-traversal=push|pull|auto` adds `traversal` and requires batch mode. The default is push. An explicit `-input_threads=N` records the requested budget as `input_threads`.
+
+Explicit batch or kernel options add the corresponding `batch_width`, `push_kernel` or `pull_kernel` entries plus `sparse_backend`. The latter reports the best available native kernel (`neon`, `avx2`, `avx512` or the `portable` fallback). The actual kernel can vary across steps.
 
 Use `-profile` with either command to print timing details on standard output. Profiling leaves output files unchanged.
 

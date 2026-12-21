@@ -191,6 +191,14 @@ static void write_metadata(const options_t *o, const dataset_t *data, size_t wor
         write_text(f, "cache_dir", o->cache_dir);
     if (o->cache_inputs)
         write_text(f, "cache_inputs", "1");
+    if (o->width_name)
+        write_text(f, "batch_width", o->width_name);
+    if (o->push_name)
+        write_text(f, "push_kernel", o->push_name);
+    if (o->pull_name)
+        write_text(f, "pull_kernel", o->pull_name);
+    if (o->width_name || o->push_name || o->pull_name)
+        write_text(f, "sparse_backend", perdif_sparse_backend());
     if (o->traversal_name)
         write_text(f, "traversal", o->traversal_name);
     if (!o->selection) {
