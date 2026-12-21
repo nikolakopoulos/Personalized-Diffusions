@@ -145,7 +145,15 @@ perdif_status status = perdif_model_create_ex(&model, n, nnz, offsets, columns, 
 | `PERDIF_TRAVERSAL_PULL` | Gather incoming contributions once per destination | Compare dense walks with push on a particular graph. |
 | `PERDIF_TRAVERSAL_AUTO` | Estimate active edge coverage and choose a direction at every step | Repeated batches on graphs where walks spread quickly. |
 
-For nonempty graphs, pull and auto build a stable incoming index once per model. Its arrays add `8 × (n + 1) + 16 × nnz` bytes for 64-bit indices and doubles, plus a fixed amount of bookkeeping. The index is immutable, shared across workers and released with the model. Construction returns `PERDIF_OUT_OF_MEMORY` if allocation fails. Scalar calls, one-query tails and models returned by `perdif_model_bipartite` use push. See the [method](method.md#6-share-work-across-users) and [measurements](../benchmark/README.md#input-caching-and-traversal).
+Supply 64-bit CSR offsets and node IDs as usual. The model copies each edge's endpoint into the smallest supported width that fits all *n* nodes. Both orientations use the same width. A bipartite model chooses its own width after including the users.
+
+| Nodes | Bytes per ID (*b*) | Bytes per edge including its double weight |
+| ---: | ---: | ---: |
+| 1 to 65,536 | 2 | 10 |
+| 65,537 to 4,294,967,296 | 4 | 12 |
+| More than 4,294,967,296 | 8 | 16 |
+
+For nonempty graphs, pull and auto build one immutable incoming index shared by all workers. Its arrays add `8 × (n + 1) + (8 + b) × nnz` bytes with eight-byte doubles, plus fixed bookkeeping. Offsets always use 64 bits. The model frees the index on destruction. Construction returns `PERDIF_OUT_OF_MEMORY` if allocation fails. Scalar calls, one-query tails and models returned by `perdif_model_bipartite` use push. See the [method](method.md#6-share-work-across-users) and [measurements](../benchmark/README.md#sparse-propagation-kernels).
 
 ### Fitting diagnostics and projection options
 

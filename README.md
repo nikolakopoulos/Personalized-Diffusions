@@ -127,6 +127,8 @@ Compare the two production solvers with `python3 benchmark/hull.py --threads 1 -
 
 To compare fresh scoring, within-batch reuse and tiled reuse in the same executable, run `python3 benchmark/reuse.py --tiles 8 --threads 1 4 10 --reps 6 --json tiles.json`. The [benchmark guide](benchmark/README.md#cross-batch-walk-reuse) covers memory use and full-precision validation.
 
+To time one eight-query graph step, run `make obj/propagation` and `./obj/propagation 4096 16 500`. The [Phase VIII benchmark](benchmark/README.md#sparse-propagation-kernels) compares two builds on synthetic graphs and the full Yahoo workload. [Compact node IDs](docs/library.md#choose-a-traversal) are automatic and keep the public CSR format unchanged.
+
 Build the separate research program with `make perdif_solvers` and run `python3 benchmark/solvers.py --reps 4 --json solvers.json` to compare training loss, scores, ranks and timings.
 
 To reproduce the [Yahoo measurements](benchmark/README.md), run `python3 benchmark/yahoo.py --threads 10 --reps 5 --cache both --json yahoo.json` after `make`. The [full-precision comparison](benchmark/README.md#full-precision-comparison) checks every candidate score and target rank before rounding.
