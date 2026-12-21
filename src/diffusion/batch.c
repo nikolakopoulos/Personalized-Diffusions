@@ -4,19 +4,66 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+// Use the smaller reported L1 data budget on heterogeneous Apple CPUs.
+// Other platforms can still request a fixed width regardless of cache size.
+static size_t cache_budget(void) {
+#if defined(__APPLE__)
+    uint64_t bytes = 0;
+    size_t length = sizeof(bytes);
+    if (!sysctlbyname("hw.l1dcachesize", &bytes, &length, NULL, 0) && bytes)
+        return bytes;
+#elif defined(_SC_LEVEL1_DCACHE_SIZE)
+    long bytes = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+    if (bytes > 0)
+        return (size_t)bytes;
+#endif
+    return 32 * 1024;
+}
 
 perdif_status perdif_workspace_create(perdif_workspace **out, size_t n, size_t k) {
+    return perdif_workspace_create_ex(out, n, k, WIDTH, PERDIF_KERNEL_AUTO, PERDIF_KERNEL_AUTO);
+}
+
+const char *perdif_sparse_backend(void) {
+    return pd_simd_name(pd_simd_best());
+}
+
+perdif_status perdif_workspace_create_ex(perdif_workspace **out, size_t n, size_t k,
+                                         size_t width, perdif_kernel push, perdif_kernel pull) {
     if (!out)
         return PERDIF_INVALID_ARGUMENT;
     *out = NULL;
-    if (!n || n > SIZE_MAX / sizeof(double) / (2 * WIDTH) || k >= SIZE_MAX / sizeof(double))
+    if ((width && width != 1 && width != 4 && width != WIDTH && width != MAX_WIDTH) ||
+        (unsigned)push > PERDIF_KERNEL_NATIVE || (unsigned)pull > PERDIF_KERNEL_NATIVE)
+        return PERDIF_INVALID_ARGUMENT;
+    // Only widen a full group if both state arrays fit the cache budget.
+    size_t capacity = width;
+    if (!capacity)
+        capacity = n <= 512 && n <= cache_budget() / sizeof(double) / (2 * MAX_WIDTH)
+                   ? MAX_WIDTH : WIDTH;
+    if (!n || n > SIZE_MAX / sizeof(double) / (2 * capacity) || k >= SIZE_MAX / sizeof(double))
         return PERDIF_INVALID_ARGUMENT;
     perdif_workspace *w = calloc(1, sizeof(*w));
     if (!w)
         return PERDIF_OUT_OF_MEMORY;
     w->nodes = n;
     w->k = k;
-    w->state = malloc(2 * WIDTH * n * sizeof(double));
+    w->capacity = capacity;
+    w->adaptive = !width;
+    pd_simd native = pd_simd_best();
+    w->push = push == PERDIF_KERNEL_NATIVE ? native : PD_SIMD_NONE;
+    w->pull = pull == PERDIF_KERNEL_NATIVE ? native : PD_SIMD_NONE;
+    if (push == PERDIF_KERNEL_AUTO && native == PD_SIMD_NEON && n >= PD_EDGE_SAMPLES * PD_EDGE_SAMPLES) {
+        w->push = native;
+        w->sparse_only = 1;
+    }
+    w->state = malloc(2 * capacity * n * sizeof(double));
     if (!w->state) {
         free(w);
         return PERDIF_OUT_OF_MEMORY;
@@ -40,7 +87,7 @@ static perdif_status prepare_fit(perdif_workspace *w, size_t r, perdif_strategy 
     if (w->fit && w->rows == r && w->strategy == strategy && w->loss == loss)
         return PERDIF_OK;
     if (pd_validate_fit(r, w->k + 1, strategy, loss) != PERDIF_OK ||
-        r > SIZE_MAX / sizeof(double) / WIDTH / (w->k + 1))
+        r > SIZE_MAX / sizeof(double) / w->capacity / (w->k + 1))
         return PERDIF_INVALID_ARGUMENT;
 
     pd_fit_workspace *fit = NULL;
@@ -48,7 +95,7 @@ static perdif_status prepare_fit(perdif_workspace *w, size_t r, perdif_strategy 
     if (status != PERDIF_OK)
         return status;
     if (w->rows != r) {
-        double *walks = realloc(w->walks, WIDTH * r * (w->k + 1) * sizeof(double));
+        double *walks = realloc(w->walks, w->capacity * r * (w->k + 1) * sizeof(double));
         if (!walks) {
             pd_fit_free(fit);
             return PERDIF_OUT_OF_MEMORY;
@@ -66,7 +113,7 @@ static perdif_status prepare_fit(perdif_workspace *w, size_t r, perdif_strategy 
 typedef struct {
     const perdif_query *test;
     const perdif_walk_tile *tile;
-    perdif_reuse_status status[WIDTH];
+    perdif_reuse_status status[MAX_WIDTH];
 } paired_block;
 
 // The seeded training state is also a membership index. Use the idle next
@@ -106,7 +153,7 @@ typedef enum { ORDINARY, FITTING, SHARED_SEED } block_kind;
 static perdif_status block(const perdif_model *m, perdif_workspace *w,
                            const perdif_query *q, size_t count, block_kind kind,
                            const double *theta, double *out, paired_block *pair) {
-    size_t width = count == 1 || kind == SHARED_SEED ? 1 : WIDTH;
+    size_t width = kind == SHARED_SEED ? 1 : pd_lanes(w, count);
     size_t steps = w->k + 1, r = q->candidates.count;
     size_t cols = r ? r : m->n;
     double *x = w->state, *y = x + m->n * width;
@@ -150,7 +197,7 @@ static perdif_status block(const perdif_model *m, perdif_workspace *w,
         memset(out, 0, count * cols * sizeof(double));
     for (size_t t = 0; t <= last; ++t) {
         if (t) {
-            pd_advance_block(m, width, x, y);
+            pd_step(m, w, width, x, y);
             double *swap = x;
             x = y;
             y = swap;
@@ -196,8 +243,8 @@ perdif_status perdif_walks_batch(const perdif_model *m, perdif_workspace *w,
         q->candidates.count > SIZE_MAX / sizeof(double) / count / (w->k + 1))
         return PERDIF_INVALID_ARGUMENT;
     size_t stride = q->candidates.count * (w->k + 1);
-    for (size_t i = 0; i < count; i += WIDTH) {
-        size_t n = count - i < WIDTH ? count - i : WIDTH;
+    for (size_t i = 0; i < count; i += w->capacity) {
+        size_t n = count - i < w->capacity ? count - i : w->capacity;
         perdif_status status = block(m, w, q + i, n, ORDINARY, NULL, walks + i * stride, NULL);
         if (status != PERDIF_OK)
             return status;
@@ -213,8 +260,8 @@ perdif_status perdif_score_batch(const perdif_model *m, perdif_workspace *w,
     size_t cols = q->candidates.count ? q->candidates.count : m->n;
     if (cols > SIZE_MAX / sizeof(double) / count)
         return PERDIF_INVALID_ARGUMENT;
-    for (size_t i = 0; i < count; i += WIDTH) {
-        size_t n = count - i < WIDTH ? count - i : WIDTH;
+    for (size_t i = 0; i < count; i += w->capacity) {
+        size_t n = count - i < w->capacity ? count - i : w->capacity;
         perdif_status status = block(m, w, q + i, n, ORDINARY,
                                      theta + i * (w->k + 1), scores + i * cols, NULL);
         if (status != PERDIF_OK)
@@ -264,7 +311,10 @@ static perdif_status corrections(const perdif_model *m, perdif_workspace *w,
         }
         return PERDIF_OK;
     }
-    perdif_query queries[WIDTH];
+    // The correction walk takes its candidate count from the first query.
+    if (!n)
+        return PERDIF_INVALID_ARGUMENT;
+    perdif_query queries[MAX_WIDTH];
     block_kind kind = SHARED_SEED;
     for (size_t l = 0; l < n; ++l) {
         queries[l] = pair->test[l];
@@ -325,10 +375,10 @@ static perdif_status prepare_pair(const perdif_model *m, perdif_workspace *w,
                                   const perdif_query *test, size_t count) {
     size_t r = test->candidates.count;
     if (!valid_batch(m, w, test, count) || !r || r > SIZE_MAX / sizeof(double) / count ||
-        r > SIZE_MAX / sizeof(double) / WIDTH / (w->k + 1))
+        r > SIZE_MAX / sizeof(double) / w->capacity / (w->k + 1))
         return PERDIF_INVALID_ARGUMENT;
     if (r != w->heldout_rows) {
-        double *extra = realloc(w->heldout, WIDTH * (w->k + 1) * r * sizeof(*extra));
+        double *extra = realloc(w->heldout, w->capacity * (w->k + 1) * r * sizeof(*extra));
         if (!extra)
             return PERDIF_OUT_OF_MEMORY;
         w->heldout = extra;
@@ -360,8 +410,8 @@ static perdif_status fit_batch(
             return status;
     }
     size_t steps = w->k + 1;
-    for (size_t i = 0; i < count; i += WIDTH) {
-        size_t n = count - i < WIDTH ? count - i : WIDTH;
+    for (size_t i = 0; i < count; i += w->capacity) {
+        size_t n = count - i < w->capacity ? count - i : w->capacity;
         paired_block pair = {.test = test ? test + i : NULL, .tile = tile};
         status = block(m, w, q + i, n, FITTING, NULL, w->walks, test ? &pair : NULL);
         if (status != PERDIF_OK)

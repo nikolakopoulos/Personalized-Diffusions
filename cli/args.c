@@ -29,6 +29,9 @@ static void usage(bool selection) {
            "  -cache_inputs     Also cache model and history CSR (requires -cache_dir)\n"
            "  -input_threads=N  Candidate loading budget (default 1, up to 4 useful)\n"
            "  -traversal=MODE   push (default), pull or auto (batch only)\n"
+           "  -batch_width=N    1, 4, 8 (default), 16 or auto (batch only)\n"
+           "  -push_kernel=MODE auto (default), portable or native for eight-lane push\n"
+           "  -pull_kernel=MODE Independent eight-lane pull policy (same choices)\n"
            "  -profile          Report input wall times and summed worker times\n"
            "  -reference        Use the scalar reference implementation\n"
            "  -max_walk=K       Maximum number of steps (default 5)\n"
@@ -65,6 +68,16 @@ static size_t positive_int(const char *option, const char *value) {
     return (size_t)number;
 }
 
+static perdif_kernel kernel(const char *value) {
+    if (!strcmp(value, "auto"))
+        return PERDIF_KERNEL_AUTO;
+    if (!strcmp(value, "portable"))
+        return PERDIF_KERNEL_PORTABLE;
+    if (!strcmp(value, "native"))
+        return PERDIF_KERNEL_NATIVE;
+    fail("Unknown sparse kernel: %s", value);
+}
+
 static char *directory(const char *override, const char *base, const char *name) {
     if (!override)
         return join_path(base, name, "");
@@ -87,6 +100,9 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"cache_dir", required_argument, NULL, 'C'},
                                             {"cache_inputs", no_argument, NULL, 'c'},
                                             {"traversal", required_argument, NULL, 'T'},
+                                            {"batch_width", required_argument, NULL, 'W'},
+                                            {"push_kernel", required_argument, NULL, 'X'},
+                                            {"pull_kernel", required_argument, NULL, 'Y'},
                                             {"profile", no_argument, NULL, 'P'},
                                             {"reference", no_argument, NULL, 'r'},
                                             {"strategy", required_argument, NULL, 's'},
@@ -106,6 +122,7 @@ options_t parse_options(int argc, char **argv, bool selection) {
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     options_t args = {.selection = selection,
                       .k = 5,
+                      .batch_width = CHUNK,
                       .user_threads = cpus > 0 ? (size_t)cpus : 1,
                       .strategy = strategies[0].strategy,
                       .strategy_name = strategies[0].name,
@@ -205,6 +222,24 @@ options_t parse_options(int argc, char **argv, bool selection) {
                 fail("Unknown traversal mode: %s", optarg);
             args.traversal_name = optarg;
             break;
+        case 'W':
+            if (!strcmp(optarg, "auto"))
+                args.batch_width = 0;
+            else if (!strcmp(optarg, "1") || !strcmp(optarg, "4") ||
+                     !strcmp(optarg, "8") || !strcmp(optarg, "16"))
+                args.batch_width = positive_int("batch_width", optarg);
+            else
+                fail("Choose -batch_width=1, 4, 8, 16 or auto");
+            args.width_name = optarg;
+            break;
+        case 'X':
+            args.push_kernel = kernel(optarg);
+            args.push_name = optarg;
+            break;
+        case 'Y':
+            args.pull_kernel = kernel(optarg);
+            args.pull_name = optarg;
+            break;
         case 'P':
             args.profile = true;
             break;
@@ -230,6 +265,8 @@ options_t parse_options(int argc, char **argv, bool selection) {
         fail("-save_vals requires -max_walk >= %d", VALIDATION_STEP);
     if (args.cache_inputs && !args.cache_dir)
         fail("-cache_inputs requires -cache_dir");
+    if (args.reference && (args.width_name || args.push_name || args.pull_name))
+        fail("Batch widths and sparse kernel options are incompatible with -reference");
     if (args.reference && args.traversal_name)
         fail("-traversal is incompatible with -reference");
     if (args.reuse_tiles) {

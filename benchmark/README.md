@@ -411,6 +411,119 @@ In the [first six pairs](results/kernels-m4.json) per worker count, median wall 
 
 All 7,307,000 saved scores and 7,307 target ranks matched at each worker count. The executable comparisons use the CLI's ten decimal places. The isolated step checks use unrounded doubles. Yahoo's 114,886 edges and 3,312 nodes need 2.27 MiB for both orientations plus the diagonal, down from 3.58 MiB. This counts the arrays owned by the model, excluding metadata and workspaces.
 
+## Hardware-aware diffusion
+
+[Phase IX](../output/pdf/perdif-optimizations.pdf#page=26) measures a single fit and score run. The [workspace](../docs/library.md#configure-batched-propagation) can choose a batch width or use a fixed one. The [push and pull controls](../DATA.md#choose-batch-width-and-kernels) are independent. To reproduce the comparison, run from the repository root with the merged [Phase VIII commit](https://github.com/nikolakopoulos/Personalized-Diffusions/commit/7e8989db556fd17ae97ec7af3dee9c1e84932533) available locally.
+
+```sh
+set -e
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+base=$(mktemp -d)
+git archive 7e8989db556fd17ae97ec7af3dee9c1e84932533 -- \
+  Makefile include src cli | tar -xf - -C "$base"
+make -C "$base" -j2 all
+make -j2 all obj/hardware perdif_compare
+
+python3 benchmark/hardware.py --sizes 256 4096 65536 131072 1048576 \
+  --steps 1024 64 5 2 1 --degree 16 --block-rows 1024 --reps 4 --csv hardware.csv
+python3 benchmark/hardware.py --sizes 4096 65536 131072 \
+  --steps 128 12 6 --reps 8 --csv hardware-repeat.csv
+for rows in 256 4096; do
+  python3 benchmark/hardware.py --sizes 65536 131072 --steps 6 3 \
+    --block-rows "$rows" --reps 4 --csv "hardware-block-$rows.csv"
+done
+
+python3 benchmark/kernels.py --baseline-bin-dir "$base" --tiles 8 \
+  --batch-width auto --push-kernel auto --pull-kernel auto \
+  --threads 1 4 10 --reps 10 --json dispatch.json
+python3 benchmark/kernels.py --baseline-bin-dir "$base" --tiles 8 \
+  --batch-width 8 --push-kernel native --pull-kernel portable \
+  --threads 1 4 10 --reps 10 --json dispatch-native.json
+```
+
+Use `--sizes 4096 --steps 64 --reps 2` for a quick check. The million-node case can require **over 1 GiB** of memory. The CMake target is `perdif_hardware` with `PERDIF_BUILD_BENCHMARKS=ON`. Pass the executable to `hardware.py --binary`. The [C driver](hardware.c) also accepts `nodes degree steps [block_rows [reverse]]` directly. For stable comparisons run the studies individually, keep the same compiler and flags for both builds and avoid other heavy workloads.
+
+### Width and SIMD
+
+Each [launch](hardware.py) processes the same 16 queries across methods, in groups of 1, 4, 8 or 16. The input for each query is fixed, and different queries have different positive values. All use the [Phase VIII graph generator](#isolated-step) and the same active rows. The driver sums the average time for every group required to process 16 queries. It excludes allocation, building layouts, seeding and verification. Each group is checked against a separate source-ordered scalar scatter before and after timing. A nonfinite result or absolute error above `1e-12` fails the run.
+
+Each launch tests portable C, all available eight-lane SIMD kernels and the automatic policy. It forces the direction to isolate each kernel. Scalar propagation always pushes. The `auto` rows use the workspace capacity chosen before timing. Timings include any per-step activity test. Forward and reverse case order alternate between launches. The raw CSV gives the width, active rows, steps, errors, build times and bytes in each extra layout.
+
+The [main study](results/hardware-m4.csv) used a 10-core Apple M4, 16 GiB, macOS 27.2.1, Apple Clang 21.0.0, `-O3 -std=c11` and Accelerate. The reported L1 data budget was 64 KiB. This machine ran NEON. The x86 paths require separate measurements on AVX2 and AVX-512F hardware. Automatic dispatch there stays portable.
+
+Median **microseconds per 16 queries** across four launches. Each pair gives portable eight-lane / automatic time. The 256-node case uses 16 lanes automatically. All larger graphs use eight, with NEON selected for sparse push. A negative saving means a longer run.
+
+| Nodes | Sparse push | Time saved | Dense pull | Time saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 2.61 / 2.49 | 4.8% | 8.96 / 7.52 | 16.1% |
+| 4,096 | 59.53 / 48.29 | 18.9% | 226.30 / 229.87 | −1.6% |
+| 65,536 | 1,335.80 / 1,060.20 | 20.6% | 5,039.90 / 6,896.80 | −36.8% |
+| 131,072 | 5,152.75 / 3,821.75 | 25.8% | 13,476.50 / 12,725.25 | 5.6% |
+| 1,048,576 | 72,674.50 / 55,929.50 | 23.0% | 415,163.50 / 443,320.00 | −6.8% |
+
+At 65,536 nodes automatic dense pull varied from 5.33 to 8.52 ms, even though it ran the same portable inner loop. A [separate eight-launch repeat](results/hardware-repeat-m4.csv) increased the steps per group to 128, 12 and 6 on 4,096, 65,536 and 131,072 nodes. Automatic sparse push saved 14.9%, 18.6% and 10.5%. Dense pull saved 2.8% on the smallest of those three and took 2.6% and 24.0% longer on the other two. These runs support the sparse push choice on this machine. The dense timings are too variable to justify enabling explicit pull by default.
+
+### Destination locality
+
+The [benchmark layouts](partition.c) operate at width eight and preserve the original addition order for each destination. Destination blocking stores edges in source order within each destination range. The two-dimensional variant additionally groups by source band. Reordered pull visits destinations in a block by their first incoming source. All three assume an existing transpose and use 32-bit node IDs for new indices. None adds storage to production models.
+
+At 1,048,576 nodes, 16,777,200 edges and 1,024 rows per block, each output block spans 64 KiB. The table reports the extra persistent arrays and descriptor on the measured build, the median of eight constructions (two per launch), and four-launch median **milliseconds per 16 queries**. Build time is excluded from the step columns.
+
+| Layout | Extra MiB | Build ms | Sparse ms | Dense ms |
+| --- | ---: | ---: | ---: | ---: |
+| Portable push | 0 | — | 72.7 | 487.3 |
+| Portable pull | 0 | — | 440.9 | 415.2 |
+| Destination blocks | 256 | 71.8 | 513.8 | 502.4 |
+| Two-dimensional tiles | 256 | 94.3 | 498.7 | 500.4 |
+| Reordered pull | 4 | 81.5 | 633.2 | 568.4 |
+
+For nonempty graphs, the edge layouts cost `40 + 16 × nnz` bytes each. Reordered pull needs `40 + 4 × nodes`. Temporary storage during construction is one or two counters per block, respectively, for the edge layouts and up to one eight-byte key per row in one block for reordered pull, excluding allocator and sorting overhead. Each counter is eight bytes here. Worker state at this scale is 16, 64, 128 or 256 MiB for widths 1, 4, 8 and 16.
+
+Even before construction, the fastest partitioned dense step at one million nodes took 20.5% longer than portable pull. On 65,536 and 131,072 nodes, [256-row](results/hardware-block-256-m4.csv) and [4,096-row](results/hardware-block-4096-m4.csv) blocks also lost to portable pull for every dense layout. These are random graphs. Locality may differ on clustered graphs. All 1,680 measurements across the four synthetic studies had zero maximum absolute error.
+
+### Single-run performance on Yahoo
+
+The [two-build protocol](#yahoo-learner) uses a warm cache, Dictionary, one-hot loss, the hull solver, three steps, automatic traversal, eight-item tiles and four input threads. Only the candidate receives the hardware flags. Untimed profiles check every saved score and rank. Ten timed pairs per worker count alternate launch order and verify the parameters and metrics with profiling and saved scores disabled.
+
+The [adaptive run](results/dispatch-m4.json) and [forced native push run](results/dispatch-native-m4.json) each have a separately timed Phase VIII baseline. The second run fixes width eight and portable pull. The table gives median **compute / wall milliseconds** and the number of pairs in which the candidate's wall time was lower. Savings use unrounded wall medians.
+
+| Candidate | Workers | Phase VIII | Phase IX | Wall saved | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Adaptive | 1 | 654.5 / 733.4 | 655.1 / 729.7 | 0.5% | 6/10 |
+| Adaptive | 4 | 210.9 / 297.1 | 207.8 / 288.4 | 2.9% | 6/10 |
+| Adaptive | 10 | 144.7 / 232.0 | 142.3 / 225.8 | 2.7% | 7/10 |
+| Native push | 1 | 655.4 / 740.8 | 674.9 / 756.6 | −2.1% | 0/10 |
+| Native push | 4 | 204.8 / 284.7 | 210.8 / 296.7 | −4.2% | 4/10 |
+| Native push | 10 | 144.8 / 237.2 | 145.0 / 233.3 | 1.6% | 5/10 |
+
+The automatic configuration reduced median wall time by 0.5–2.9% and won six or seven of ten pairs per worker count. The effect was small compared with the synthetic sparse-step savings. Forcing NEON push increased median compute time at all three worker counts and lost every one-worker pair on wall time. These data support keeping explicit push selective on this machine.
+
+Yahoo's 3,312 items fall below the automatic NEON threshold. Adaptive mode can narrow short groups while retaining eight lanes for full groups. Each configuration computed 953 correction walks. All 7,307,000 scores saved to ten decimal places and all 7,307 target ranks matched in the untimed profiles.
+
+### Compare kernels before rounding
+
+```sh
+set -e
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+cache=$(mktemp -d)
+check_hardware() {
+  echo "# $*"
+  ./perdif_compare hardware -strategy=dictionary -solver=hull \
+    -input_threads=4 -cache_inputs -cache_dir="$cache" "$@"
+}
+for width in auto 1 4 8 16; do
+  check_hardware -max_walk=3 -batch_width="$width" -traversal=auto -reuse_tiles=8
+done
+check_hardware -max_walk=3 -batch_width=8 -traversal=push \
+  -push_kernel=native -pull_kernel=portable
+check_hardware -max_walk=3 -batch_width=8 -traversal=pull \
+  -push_kernel=portable -pull_kernel=native -reuse_walks
+check_hardware -max_walk=10 -batch_width=8 -traversal=auto \
+  -push_kernel=native -pull_kernel=native -reuse_tiles=8 -bpr_fit
+```
+
+The [comparison](compare.c) uses the same solver, traversal policy and reuse mode on both sides. Its reference is the portable eight-lane workspace in the current build. A difference above `1e-12` in any parameter or score, or any changed rank, fails the command. In [all eight checks](results/dispatch-checks-m4.txt) on this M4, every parameter and all 7,307,000 candidate scores agreed exactly with the reference, with zero changes among 7,307 target ranks per check. Other builds can round products differently.
+
 ## Experimental solvers
 
 [Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).

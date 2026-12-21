@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(PerDif VERSION 1.6.0 LANGUAGES C)
+project(PerDif VERSION 1.7.0 LANGUAGES C)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
@@ -8,16 +8,18 @@ option(PERDIF_BUILD_CLI "Build the two command-line programs" ON)
 option(PERDIF_BUILD_EXAMPLES "Build the in-memory C example" ON)
 option(PERDIF_BUILD_BENCHMARKS "Build benchmarks and the CLI comparison tools" OFF)
 
-option(PERDIF_DISABLE_SIMD "Use portable simplex projection kernels" OFF)
+option(PERDIF_DISABLE_SIMD "Disable explicit sparse and projection SIMD intrinsics" OFF)
 option(PERDIF_TEST_YAHOO "Run the complete Yahoo regression in CTest" OFF)
 
 include(cmake/PerDifCBLAS.cmake)
 set(optimizer_sources src/optimization/fit.c src/optimization/projection.c src/optimization/hull.c)
+set(sparse_kernels src/diffusion/propagate.c src/diffusion/simd.c)
 if(PERDIF_DISABLE_SIMD)
-  set_source_files_properties(src/optimization/projection.c tests/unit/projection.c PROPERTIES
+  set_source_files_properties(src/optimization/projection.c tests/unit/projection.c
+    src/diffusion/simd.c tests/unit/simd.c PROPERTIES
     COMPILE_DEFINITIONS PERDIF_DISABLE_SIMD)
 endif()
-add_library(perdif src/sparse/model.c src/diffusion/propagate.c src/diffusion/walk.c src/diffusion/batch.c
+add_library(perdif src/sparse/model.c ${sparse_kernels} src/diffusion/walk.c src/diffusion/batch.c
     src/diffusion/tile.c ${optimizer_sources})
 add_library(PerDif::perdif ALIAS perdif)
 set_target_properties(perdif PROPERTIES
@@ -63,10 +65,13 @@ if(PERDIF_BUILD_BENCHMARKS)
   target_compile_definitions(perdif_benchmark PRIVATE _POSIX_C_SOURCE=200809L)
   target_link_libraries(perdif_benchmark PRIVATE PerDif::perdif m)
   # Use the private step kernel even when the library hides its symbols.
-  add_executable(perdif_propagation benchmark/propagation.c src/diffusion/propagate.c)
-  target_include_directories(perdif_propagation PRIVATE src)
-  target_compile_features(perdif_propagation PRIVATE c_std_11)
-  target_link_libraries(perdif_propagation PRIVATE PerDif::perdif m)
+  add_executable(perdif_propagation benchmark/propagation.c ${sparse_kernels})
+  add_executable(perdif_hardware benchmark/hardware.c benchmark/partition.c ${sparse_kernels})
+  foreach(tool IN ITEMS perdif_propagation perdif_hardware)
+    target_include_directories(${tool} PRIVATE src)
+    target_compile_features(${tool} PRIVATE c_std_11)
+    target_link_libraries(${tool} PRIVATE PerDif::perdif m)
+  endforeach()
   if(PERDIF_BUILD_CLI)
     add_executable(perdif_compare benchmark/compare.c)
     target_include_directories(perdif_compare PRIVATE cli)
@@ -108,7 +113,19 @@ if(BUILD_TESTING)
     add_test(NAME ${method} COMMAND test_${method})
   endforeach()
 
-  add_executable(test_indices tests/unit/indices.c src/diffusion/propagate.c)
+  add_executable(test_partition tests/unit/partition.c benchmark/partition.c)
+  target_include_directories(test_partition PRIVATE src benchmark)
+  target_compile_features(test_partition PRIVATE c_std_11)
+  target_link_libraries(test_partition PRIVATE PerDif::perdif m)
+  add_test(NAME partition COMMAND test_partition)
+
+  add_executable(test_simd tests/unit/simd.c src/diffusion/simd.c)
+  target_include_directories(test_simd PRIVATE include src)
+  target_compile_features(test_simd PRIVATE c_std_11)
+  target_link_libraries(test_simd PRIVATE m)
+  add_test(NAME simd COMMAND test_simd)
+
+  add_executable(test_indices tests/unit/indices.c ${sparse_kernels})
   target_include_directories(test_indices PRIVATE include src)
   target_compile_features(test_indices PRIVATE c_std_11)
   add_test(NAME indices COMMAND test_indices)
@@ -118,6 +135,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_api PRIVATE PerDif::perdif m)
   add_test(NAME public_api COMMAND test_api)
   if(TARGET perdif_benchmark)
+    add_test(NAME hardware COMMAND perdif_hardware 129 8 3 32)
     add_test(NAME propagation COMMAND perdif_propagation 128 8 3)
     add_test(NAME traversal COMMAND perdif_benchmark --traversal 128 8 17 3)
   endif()
@@ -128,7 +146,7 @@ if(BUILD_TESTING)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     set(integration_tests cli cache hull_benchmark systems reuse kernels)
     if(TARGET perdif_solvers)
-      list(APPEND integration_tests solvers)
+      list(APPEND integration_tests solvers dispatch)
     endif()
     if(PERDIF_TEST_YAHOO)
       list(APPEND integration_tests yahoo)
@@ -152,10 +170,14 @@ if(BUILD_TESTING)
         add_test(NAME compare_tiles COMMAND perdif_compare reuse
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3
           -solver=hull -traversal=auto -reuse_tiles=8)
+        add_test(NAME compare_hardware COMMAND perdif_compare hardware
+          -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3
+          -solver=hull -traversal=auto -reuse_tiles=8 -batch_width=8
+          -push_kernel=native -pull_kernel=native)
         add_test(NAME solver_study COMMAND perdif_solvers
           -input_dir=${CMAKE_CURRENT_SOURCE_DIR}/data/in/yahoo -strategy=dictionary -max_walk=3)
         set_tests_properties(compare_free compare_dictionary compare_validation
-          compare_projection compare_hull compare_traversal compare_reuse compare_tiles solver_study
+          compare_projection compare_hull compare_traversal compare_reuse compare_tiles compare_hardware solver_study
           PROPERTIES
           ENVIRONMENT "OPENBLAS_NUM_THREADS=1;VECLIB_MAXIMUM_THREADS=1")
       endif()

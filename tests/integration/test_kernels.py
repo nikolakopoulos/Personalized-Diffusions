@@ -18,32 +18,33 @@ class Kernels(unittest.TestCase):
     setUp = test_cli.PerDif.setUp
     repeat_users = test_cli.PerDif.repeat_users
 
-    def study(self, reps, *options):
+    def study(self, reps, *options, budget=3):
         # An A/A run exercises both roles without needing a historical checkout.
         path = self.root / "kernels.json"
         proc = subprocess.run(
             [sys.executable, "-B", test_cli.ROOT / "benchmark/kernels.py", "--baseline-bin-dir",
              test_cli.BIN, "--bin-dir", test_cli.BIN, "--input-dir", self.data, "--threads",
-             "1", "3", "--json", path, "--reps", str(reps), *options],
+             "1", str(budget), "--json", path, "--reps", str(reps), *options],
             cwd=self.root, text=True, capture_output=True, timeout=45,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn(str(self.root), path.read_text())
         report = json.loads(path.read_text())
         self.assertEqual(set(report["binary_sha256"]), {"baseline", "candidate"})
-        self.assertEqual(report["requested_workers"], [1, 3])
+        self.assertEqual(report["requested_workers"], [1, budget])
         self.assertEqual(report["input_threads"], 4)
         self.assertEqual(report["metadata"]["traversal"], "auto")
         self.assertEqual(report["metadata"]["solver"], "hull")
         self.assertEqual(len(report["cache_sha256"]), 5)
         self.assertIn("checks", report["cold"])
         self.assertEqual(set(report["scaling"]["1"]["checks"]), {"candidate"})
-        self.assertEqual(set(report["scaling"]["3"]["checks"]), {"baseline", "candidate"})
+        self.assertEqual(set(report["scaling"][str(budget)]["checks"]), {"baseline", "candidate"})
         return report
 
     def test_alternating_pairs(self):
         self.repeat_users(25)
         report = self.study(2)
+        self.assertNotIn("candidate_options", report)
         self.assertEqual(report["reuse_tiles"], 8)
         self.assertEqual(report["metadata"]["max_walk"], "3")
         for run in report["scaling"].values():
@@ -78,6 +79,41 @@ class Kernels(unittest.TestCase):
             self.assertEqual(run["samples"], [])
             self.assertEqual(run["medians"], {})
             self.assertEqual(run["speedup"], {})
+
+    def test_candidate_options(self):
+        self.repeat_users(25)
+        # At width 16 the fixture has only two scheduling groups.
+        report = self.study(2, "--batch-width", "auto", "--push-kernel", "native",
+                            "--pull-kernel", "portable", budget=2)
+        opts = report["candidate_options"]
+        self.assertIn(opts["sparse_backend"], ("portable", "neon", "avx2", "avx512"))
+        self.assertEqual(opts, dict(batch_width="auto", push_kernel="native",
+                                    pull_kernel="portable", sparse_backend=opts["sparse_backend"]))
+        self.assertTrue(opts.keys().isdisjoint(report["metadata"]))
+        for run in report["scaling"].values():
+            scores = run["checks"]["candidate"]["predictions/w0.pred"]
+            self.assertEqual(scores["values"], 100)
+            self.assertTrue(scores["passed"])
+        partial = self.study(0, "--batch-width", "16", budget=2)
+        self.assertEqual(partial["candidate_options"],
+                         dict(batch_width="16", sparse_backend=opts["sparse_backend"]))
+
+    def test_rejects_changed_kernel_metadata(self):
+        launch = kernels.systems.launch
+        args = SimpleNamespace(input_dir=self.data, threads=[1], max_walk=3, tiles=8, reps=1,
+                               push_kernel="portable")
+        binaries = dict(baseline=test_cli.BIN / "perdif_learn", candidate=self.root / "candidate")
+
+        def altered(binary, *args, **kwargs):
+            self.assertEqual("push_kernel" in kwargs, binary == binaries["candidate"])
+            run = launch(binaries["baseline"], *args, **kwargs)
+            if binary == binaries["candidate"] and not kwargs["profile"]:
+                run[0]["push_kernel"] = "auto"
+            return run
+
+        with patch.object(kernels.systems, "launch", altered):
+            with self.assertRaisesRegex(ValueError, "incorrect sparse kernel options for candidate"):
+                kernels.run(args, binaries, self.root)
 
     def test_rejects_changed_candidate_score(self):
         launch = kernels.systems.launch

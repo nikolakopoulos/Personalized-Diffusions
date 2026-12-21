@@ -78,12 +78,13 @@ In the [Yahoo benchmark](benchmark/README.md#production-hull-solver) with three 
 
 ## Run repeated experiments
 
-The commands process up to eight users together. Each worker reuses its walk buffers and fitting workspace. The learner accumulates test scores only for the requested candidates. The [batch C API](docs/library.md#batch-queries) also supports full-catalog scoring.
+By default the commands process up to eight users together. Each worker reuses its walk buffers and fitting workspace. The learner accumulates test scores only for the requested candidates. The [batch C API](docs/library.md#batch-queries) also supports full-catalog scoring.
 
 - Add `-cache_dir=data/out/yahoo-cache` to reuse [parsed candidate lists](DATA.md#reuse-candidate-lists). The first run builds the cache. Later runs check the original files for changes.
 - Add `-cache_inputs` alongside `-cache_dir` to [reuse parsed models and histories](DATA.md#cache-models-and-histories).
 - Use `-input_threads=4` to [load and check candidates concurrently](DATA.md#load-candidates-in-parallel) in the learner, or `-input_threads=2` for model selection. The default is serial loading.
 - Try `-traversal=auto` for walks that reach most items after a few steps. It builds one [incoming index](docs/library.md#choose-a-traversal) per model and chooses a direction at each step. The default `push` needs less memory.
+- Try `-batch_width=auto` to use fewer lanes in short batches and up to 16 for small graphs. You can also [tune push and pull separately](DATA.md#choose-batch-width-and-kernels). The default width stays at eight.
 - Add `-reuse_walks` to [reuse training walks](DATA.md#reuse-training-walks) when the only new item in a test history is the validation target. The learner shares that item's walk across users and scores other histories from scratch.
 - For repeated validation targets, try `-reuse_tiles=8` in place of `-reuse_walks`. It [shares item walks across batches](DATA.md#share-item-walks-across-batches) and limits the number of stored item trajectories per tile.
 - Use `-profile` to [time loading, fitting, scoring and evaluation](DATA.md#outputs). Use `-reference` to compare the default fit with the scalar implementation.
@@ -128,6 +129,8 @@ Compare the two production solvers with `python3 benchmark/hull.py --threads 1 -
 To compare fresh scoring, within-batch reuse and tiled reuse in the same executable, run `python3 benchmark/reuse.py --tiles 8 --threads 1 4 10 --reps 6 --json tiles.json`. The [benchmark guide](benchmark/README.md#cross-batch-walk-reuse) covers memory use and full-precision validation.
 
 To time one eight-query graph step, run `make obj/propagation` and `./obj/propagation 4096 16 500`. The [Phase VIII benchmark](benchmark/README.md#sparse-propagation-kernels) compares two builds on synthetic graphs and the full Yahoo workload. [Compact node IDs](docs/library.md#choose-a-traversal) are automatic and keep the public CSR format unchanged.
+
+To compare batch widths, SIMD and graph layouts for the same 16 queries, run `make obj/hardware` and `python3 benchmark/hardware.py --sizes 4096 --steps 64 --csv hardware.csv`. The [Phase IX study](benchmark/README.md#hardware-aware-diffusion) includes graphs up to 1,048,576 nodes and checks the complete learner against Phase VIII.
 
 Build the separate research program with `make perdif_solvers` and run `python3 benchmark/solvers.py --reps 4 --json solvers.json` to compare training loss, scores, ranks and timings.
 

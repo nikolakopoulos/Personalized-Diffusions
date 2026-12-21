@@ -93,7 +93,8 @@ def read_tiles(output, limit, meta):
 
 
 def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=False, scores=False,
-           solver="hull", max_walk=3, pairwise=False, reuse=False, tiles=None):
+           solver="hull", max_walk=3, pairwise=False, reuse=False, tiles=None,
+           batch_width=None, push_kernel=None, pull_kernel=None):
     loaders = INPUT_THREADS.get(mode)
     inputs = mode != "candidates"
     traversal = "auto" if loaders else mode
@@ -102,6 +103,10 @@ def launch(binary, data, cache, dest, threads, mode, *, cold=False, profile=Fals
     cmd = [binary, f"-input_dir={data}", f"-output_dir={dest}", f"-cache_dir={cache}",
            f"-usr_threads={threads}", "-strategy=dictionary", f"-max_walk={max_walk}", f"-solver={solver}",
            f"-traversal={traversal}"]
+    for key, value in (("batch_width", batch_width), ("push_kernel", push_kernel),
+                       ("pull_kernel", pull_kernel)):
+        if value is not None:
+            cmd.append(f"-{key}={value}")
     if pairwise:
         cmd.append("-bpr_fit")
     if tiles is not None:

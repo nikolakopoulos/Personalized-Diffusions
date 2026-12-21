@@ -1,0 +1,48 @@
+# -max_walk=3 -batch_width=auto -traversal=auto -reuse_tiles=8
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=auto push=auto pull=auto available=neon tiles=8
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=3 -batch_width=1 -traversal=auto -reuse_tiles=8
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=1 push=auto pull=auto available=neon tiles=8
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=3 -batch_width=4 -traversal=auto -reuse_tiles=8
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=4 push=auto pull=auto available=neon tiles=8
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=3 -batch_width=8 -traversal=auto -reuse_tiles=8
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=8 push=auto pull=auto available=neon tiles=8
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=3 -batch_width=16 -traversal=auto -reuse_tiles=8
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=16 push=auto pull=auto available=neon tiles=8
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=3 -batch_width=8 -traversal=push -push_kernel=native -pull_kernel=portable
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=8 push=native pull=portable available=neon tiles=0
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=3 -batch_width=8 -traversal=pull -push_kernel=portable -pull_kernel=native -reuse_walks
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=8 push=portable pull=native available=neon tiles=0
+users=7307 items=3312 models=1 k=3
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0
+# -max_walk=10 -batch_width=8 -traversal=auto -push_kernel=native -pull_kernel=native -reuse_tiles=8 -bpr_fit
+Loaded 7307 users, 3312 items, 1 model(s) from data/in/yahoo
+reference=portable8 batch_width=8 push=native pull=native available=neon tiles=8
+users=7307 items=3312 models=1 k=10
+max_abs_theta=0 max_abs_mu=0
+scores=7307000 max_abs_scores=0 ranks=7307 changed_ranks=0

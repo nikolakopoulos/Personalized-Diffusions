@@ -545,7 +545,7 @@ static void test_shared_seed(void) {
     perdif_model_free(m);
 }
 
-static void test_walk_tile(void) {
+static void test_walk_tile(perdif_traversal traversal, size_t width, perdif_kernel kernel) {
     // Ten sources on a directed cycle span two groups. Vary the optimal
     // length for the same source in later user batches. Item 10 is isolated.
     enum { n = 11, k = 4, users = 19 };
@@ -556,13 +556,12 @@ static void test_walk_tile(void) {
     perdif_model *m;
     perdif_workspace *w;
     perdif_walk_tile *tile;
-    OK(perdif_model_create_ex(&m, n, 10, offsets, edges, weights, PERDIF_TRAVERSAL_AUTO));
-    OK(perdif_workspace_create(&w, n, k));
+    OK(perdif_model_create_ex(&m, n, 10, offsets, edges, weights, traversal));
+    OK(perdif_workspace_create_ex(&w, n, k, width, kernel, kernel));
     OK(perdif_walk_tile_create(&tile, m, w, (perdif_items){sources, 10}));
     // Neither the caller's ID list nor the constructor's scratch is retained.
     memset(sources, 0, sizeof(sources));
     perdif_workspace_free(w);
-    OK(perdif_workspace_create(&w, n, k));
     perdif_query train[users], test[users];
     uint64_t full[users][2], cv[users][2], candidates[users][2];
     for (size_t u = 0; u < users; ++u) {
@@ -575,20 +574,63 @@ static void test_walk_tile(void) {
         train[u] = (perdif_query){{full[u] + 1, 1}, {cv[u], 2}};
         test[u] = (perdif_query){{full[u], 2}, {candidates[u], 2}};
     }
+    // Compare paired scoring with and without a tile to an independent
+    // eight-lane portable fit and fresh walk. Exercise a full 16-lane block
+    // followed by either a singleton or a partially occupied block.
     double theta[users * (k + 1)], scores[users * 2];
+    double fitted[users * (k + 1)], fresh[users * 2];
     perdif_reuse_status reuse[users];
-    OK(perdif_fit_score_tiled(tile, w, train, test, users, PERDIF_SINGLE_BEST, PERDIF_RMSE,
-                              theta, NULL, scores, PERDIF_SOLVER_PROJECTED, PERDIF_PROJECTION_AUTO,
-                              NULL, NULL, reuse));
-    for (size_t u = 0; u < users; ++u) {
-        assert(theta[u * (k + 1) + u / 4] == 1);
-        assert(reuse[u] == PERDIF_REUSE_APPLIED);
-        near(scores[2 * u], 0.5);
-        near(scores[2 * u + 1], 0);
+    OK(perdif_workspace_create_ex(&w, n, k, 8, PERDIF_KERNEL_PORTABLE, PERDIF_KERNEL_PORTABLE));
+    OK(perdif_fit_batch(m, w, train, users, PERDIF_SINGLE_BEST, PERDIF_RMSE, fitted, NULL));
+    OK(perdif_score_batch(m, w, test, users, fitted, fresh));
+    perdif_workspace_free(w);
+    OK(perdif_workspace_create_ex(&w, n, k, width, kernel, kernel));
+    for (size_t count = 17; count <= users; count += 2) {
+        for (int tiled = 0; tiled <= 1; ++tiled) {
+            if (tiled)
+                OK(perdif_fit_score_tiled(tile, w, train, test, count, PERDIF_SINGLE_BEST,
+                                          PERDIF_RMSE, theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                                          PERDIF_PROJECTION_AUTO, NULL, NULL, reuse));
+            else
+                OK(perdif_fit_score_batch(m, w, train, test, count, PERDIF_SINGLE_BEST,
+                                          PERDIF_RMSE, theta, NULL, scores, PERDIF_SOLVER_PROJECTED,
+                                          PERDIF_PROJECTION_AUTO, NULL, NULL, reuse));
+            for (size_t i = 0; i < count * (k + 1); ++i)
+                assert(theta[i] == fitted[i]);
+            for (size_t i = 0; i < count * 2; ++i)
+                near(scores[i], fresh[i]);
+            for (size_t u = 0; u < count; ++u) {
+                assert(theta[u * (k + 1) + u / 4] == 1);
+                assert(reuse[u] == PERDIF_REUSE_APPLIED);
+                near(scores[2 * u], 0.5);
+                near(scores[2 * u + 1], 0);
+            }
+        }
     }
     perdif_walk_tile_free(tile);
     perdif_workspace_free(w);
     perdif_model_free(m);
+}
+
+static void test_sparse_kernels(void) {
+    const char *backend = perdif_sparse_backend();
+    assert(backend && (!strcmp(backend, "portable") || !strcmp(backend, "neon") ||
+                       !strcmp(backend, "avx2") || !strcmp(backend, "avx512")));
+    perdif_workspace *w;
+    const perdif_kernel automatic = PERDIF_KERNEL_AUTO;
+    INVALID(perdif_workspace_create_ex(NULL, 3, 1, 8, automatic, automatic));
+    INVALID(perdif_workspace_create_ex(&w, 3, 1, 2, automatic, automatic));
+    INVALID(perdif_workspace_create_ex(&w, 3, 1, SIZE_MAX, automatic, automatic));
+    INVALID(perdif_workspace_create_ex(&w, 3, 1, 8, (perdif_kernel)-1, automatic));
+    INVALID(perdif_workspace_create_ex(&w, 3, 1, 8, automatic, (perdif_kernel)3));
+    assert(!w);
+    const size_t widths[] = {0, 1, 4, 8, 16};
+    for (size_t i = 0; i < sizeof(widths) / sizeof(*widths); ++i) {
+        for (int mode = PERDIF_TRAVERSAL_PUSH; mode <= PERDIF_TRAVERSAL_AUTO; ++mode) {
+            test_walk_tile(mode, widths[i], PERDIF_KERNEL_PORTABLE);
+            test_walk_tile(mode, widths[i], PERDIF_KERNEL_NATIVE);
+        }
+    }
 }
 
 static void test_walk_tile_errors(void) {
@@ -797,7 +839,7 @@ int main(void) {
     test_hull_fit(31);
     test_fit_score(0);
     test_fit_score(1);
-    test_walk_tile();
+    test_sparse_kernels();
     test_walk_tile_errors();
     test_shared_seed();
     test_fit_score_errors();

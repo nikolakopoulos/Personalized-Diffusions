@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, fitting, input caching, walk reuse and sparse graph kernels},
+ pdfsubject={Batched walks, fitting, caching, walk reuse, SIMD and graph layouts},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -72,9 +72,9 @@ improved median wall time by \textbf{2.80$\times$ for Free},
 relative to scalar walks with text input. All 87,684 target ranks agreed.
 The optional hull solver later cut one-worker wall time from 4.24 to
 1.66 seconds on a three-step Dictionary fit. Fifteen of 7,307 ranks changed.
-Sharing item walks across batches cut the number of corrections from
-2,792 to 953. Compact node IDs then reduced Yahoo's edge storage by
-$37.5\%$. Both changes preserved all test target ranks.
+Sharing item walks cut corrections from 2,792 to 953. Compact IDs saved
+$37.5\%$ of edge storage. We also measure how batch width, SIMD and
+graph layout affect a single run on graphs of up to $2^{20}$ nodes.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -112,11 +112,11 @@ measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 
 \textbf{V. Profile the learner.} Pages 15--19 cover caching, graph traversal and parallel input.
 
-\textbf{VI. Reuse training walks.} Pages 20--21 derive and measure a one-item update.
-
-\textbf{VII. Share item walks.} Pages 22--23 examine reuse across batches and its cost.
+\textbf{VI--VII. Reuse walks.} Pages 20--23 cover one-item updates and sharing across batches.
 
 \textbf{VIII. Compact the graph.} Pages 24--25 measure the kernels and the full learner.
+
+\textbf{IX. Tune propagation.} Pages 26--28 compare SIMD, adaptive batches and graph layouts.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -1669,4 +1669,215 @@ metrics and the count of 953 correction walks agreed.
 
 \where[Reproduction]{See the sparse propagation benchmarks in \code{benchmark/README.md}.
 The raw CSV and both Yahoo JSON files are in \code{benchmark/results/}.}
+\newpage
+\section{How many queries fit in a row?}
+An edge $i\to j$ with weight $p_{ij}$ contributes $p_{ij} X_{i,:}$ to
+$Y_{j,:}$. A row holds $b$ queries at the same node. A wider row shares
+each edge lookup among more queries, but increases the memory touched
+by each random access. Phase IX separates the choice of $b$ from the
+instructions used to update a row.
+
+\subsection{IX-A  /  Vectorize independent queries}
+At $b=8$ the native kernel broadcasts one edge weight and updates eight
+independent doubles. Push scatters to destination rows. Pull holds one
+row of partial sums in registers. Both preserve the contribution order
+for a given query, including parallel edges and the final diagonal term.
+
+\blockstart
+\begin{tikzpicture}[x=1.22cm,y=.62cm,font=\small\sffamily]
+\foreach \name/\y/\width/\count in {NEON/3/2/4,AVX2/1.65/4/2,AVX-512F/.3/8/1}{
+ \node[anchor=east,text=Ink,font=\small\sffamily\bfseries] at (-.1,\y) {\name};
+ \foreach \i in {0,...,7}{
+   \pgfmathtruncatemacro{\idx}{\i+1}
+   \fill[Pale] (\i+.03,\y-.44) rectangle (\i+.97,\y+.44);
+   \node[text=Teal] at (\i+.5,\y) {$q_{\idx}$};
+ }
+ \pgfmathtruncatemacro{\last}{\count-1}
+ \foreach \v in {0,...,\last}{
+   \draw[Teal,line width=.55pt] (\v*\width+.025,\y-.46)
+      rectangle ++(\width-.05,.92);
+ }
+ \node[anchor=west,text=Slate] at (8.12,\y) {\count\,$\times$\,\width};
+}
+\end{tikzpicture}
+\blockend
+\note{Figure 12.}{Each outline represents one vector of double-precision
+values. No reduction across queries is needed. The instruction sets are
+alternatives for the same eight-query step.}
+
+AArch64 NEON uses fused multiply-add. On x86-64 GCC and Clang build
+separate AVX2 and AVX-512F functions. A CPU check gates their use.
+The portable C path remains available for every width. Compilers may
+vectorize it too. Fused operations can change the last bits of a result.
+
+\subsection{IX-B  /  Choose the width before the first step}
+Two $n\times b$ states occupy $16nb$ bytes. Adaptive mode allows 16
+lanes if $n\le512$ and $256n$ bytes fit the reported L1 data cache.
+Otherwise capacity is eight. The fallback cache estimate is 32\,KiB.
+Each block uses the smallest width in $\{1,4,8,16\}$ that holds its
+queries. A shared seed needs one lane. Keeping the stride fixed through
+the walk avoids copying live state when the frontier grows.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+\textbf{Portable sparse push} & \textbf{1 lane} & \textbf{4 lanes} & \textbf{8 lanes} & \textbf{16 lanes}\\
+\midrule
+256 nodes ($\mu$s) & 7.37 & 3.03 & 2.61 & \textbf{2.45}\\
+1,048,576 nodes (ms) & 110.31 & \textbf{68.06} & 72.67 & 88.08\\
+Two states at 1,048,576 nodes (MiB) & 16 & 64 & 128 & 256\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 22.}{Four-launch medians for the same 16 queries (page~28).
+The widest portable kernel wins on the small graph. On the large graph,
+four lanes use half the state of eight and improve this particular step.}
+
+\subsection{Use activity to select the push kernel}
+If $X_{i,:}=0$, its diagonal term is zero. The native push can skip
+reading and rewriting $Y_{i,:}$ in the final pass, preserving any mass
+received from other nodes. For $n\ge4{,}096$, automatic eight-lane push
+uses NEON when at most 16 of 64 sampled rows are active. A varying
+offset in each bin reduces aliasing with periodic inputs. The separate
+direction test on page~16 samples edges, giving more weight to hubs.
+Automatic pull and automatic x86 execution use portable C.
+
+\where{\code{src/diffusion/batch.c}, \code{propagate.c} and \code{simd.c}.
+The default capacity remains eight. Use \code{-batch\_width=auto} for adaptive batching.}
+\newpage
+\section{Does partitioning the graph pay off?}
+\subsection{IX-C  /  Bound the active destination range}
+Eight doubles occupy 64 bytes per node. Restricting updates to $B=1{,}024$
+destinations at a time bounds the output region to 64\,KiB. Source rows,
+indices and weights still need space. We tested three ways of changing
+access order, with the same graph and eight queries per block.
+
+\textbf{Destination blocks.} Scatter each outgoing edge into the block
+containing its destination. Retain outgoing order within each block.
+Complete one block, including its diagonal, before starting another.
+
+\textbf{Two-dimensional tiles.} Split each destination block into bands
+of $B$ sources. Visit occupied bands in ascending order. Within a band
+keep the original incoming order per destination. Stable counting and a
+reusable histogram avoid storing a square directory of empty tiles.
+
+\textbf{Reordered pull.} Keep the incoming index. Within each block, visit
+destinations in order of their first source, breaking ties by destination.
+This changes the sequence of visits without renumbering nodes.
+
+\subsection{Separate recurring cost from preparation}
+For $E$ edges on this 64-bit build, the first two layouts add $16E+40$
+bytes each. The third adds $4n+40$. Construction also needs one or two
+arrays of $\lceil n/B\rceil$ counters or up to $B$ sort keys, respectively.
+These figures exclude allocator overhead and any scratch used by the sort.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+& \textbf{Extra MiB} & \textbf{Build (ms)} &
+\textbf{Sparse (ms)} & \textbf{Dense (ms)}\\
+\midrule
+Portable push & 0 & --- & \textbf{72.7} & 487.3\\
+Portable pull & 0 & --- & 440.9 & \textbf{415.2}\\
+Destination blocks & 256 & 71.8 & 513.8 & 502.4\\
+Two-dimensional tiles & 256 & 94.3 & 498.7 & 500.4\\
+Reordered pull & 4 & 81.5 & 633.2 & 568.4\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 23.}{At $2^{20}$ nodes and $16{,}777{,}200$ stored edges,
+each step processes the same 16 queries in two groups. Step times are
+medians of four launches. Build times summarize eight constructions,
+one for each frontier in each launch. Extra storage is relative to the
+existing pair of graph orientations.}
+
+For construction cost $C$, baseline step time $t_0$ and partitioned time
+$t_p$, the first profitable integer step count is
+$\lfloor C/(t_0-t_p)\rfloor+1$ when $t_p<t_0$.
+Here even the fastest partitioned dense step took 20.5\% longer than
+pull. No number of identical steps recovers that cost. The two edge
+layouts also visit edges from inactive sources, which is especially
+costly on a sparse frontier.
+
+At 65,536 and 131,072 nodes we also tried 256 and 4,096 rows per block.
+All three layouts still lost to dense pull. Community structure may change
+locality on other graphs. These layouts remain benchmark experiments.
+
+\where[Reproduction]{\code{benchmark/partition.c} implements the layouts.
+Use \code{benchmark/hardware.py} with \code{--block-rows} to vary the working set.}
+\newpage
+\section{What changes in a single run?}
+\subsection{IX-D  /  Compare equal work}
+The graph and frontiers follow page~25. Each case now processes
+16 queries. The driver checks all 16 against an independent scalar scatter
+before and after timing. Width one runs 16 groups, width four runs four,
+and so on. We reverse case order on alternate launches. Automatic mode
+chooses the width and kernel with the direction fixed for each test.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{Sparse push} ($\mu$s)} &
+\multicolumn{3}{c}{\textbf{Dense pull} ($\mu$s)}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+\textbf{Nodes} & \textbf{C, 8} & \textbf{Auto} & \textbf{Saved} &
+\textbf{C, 8} & \textbf{Auto} & \textbf{Saved}\\
+\midrule
+256 & 2.61 & 2.49 & 4.8\% & 8.96 & 7.52 & 16.1\%\\
+4,096 & 59.53 & 48.29 & 18.9\% & 226.3 & 229.9 & $-1.6$\%\\
+65,536 & 1,335.8 & 1,060.2 & 20.6\% & 5,039.9 & 6,896.8 & $-36.8$\%\\
+131,072 & 5,152.8 & 3,821.8 & 25.8\% & 13,476.5 & 12,725.3 & 5.6\%\\
+1,048,576 & 72,674.5 & 55,929.5 & 23.0\% & 415,163.5 & 443,320.0 & $-6.8$\%\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 24.}{Medians of four launches on the Apple M4. The portable
+eight-lane kernel is the reference in this build. Each group repeats
+1,024, 64, 5, 2 or 1 steps in increasing size order. All errors were zero.}
+
+Only the smallest graph used 16 lanes automatically. Sparse push used
+NEON on the other four. A separate eight-launch repeat on the middle
+three graphs saved 14.9\%, 18.6\% and 10.5\% for sparse push. Dense pull
+varied even with the same portable inner loop. At 65,536 nodes the
+penalty fell to 2.6\%. At 131,072 nodes the repeat took 24.0\% longer.
+The timings support selective use of NEON on this CPU. We have no
+runtime measurements for AVX2 or AVX-512F.
+
+\subsection{Keep the Phase VIII workload fixed on Yahoo}
+We compared revision \code{7e8989d} with adaptive width and automatic
+kernels under the page~25 protocol, using ten new pairs per worker
+count. Yahoo has 3,312 items, below the NEON threshold. Full groups
+still have eight lanes. Only short groups can narrow.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{Compute (ms)}} &
+\multicolumn{3}{c}{\textbf{Wall (ms)}} & \textbf{Faster pairs}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-6}
+\textbf{Workers} & \textbf{VIII} & \textbf{IX} & \textbf{VIII} & \textbf{IX} &
+\textbf{Saved} & \textbf{for IX}\\
+\midrule
+1 & 654.5 & 655.1 & 733.4 & 729.7 & 0.5\% & 6/10\\
+4 & 210.9 & 207.8 & 297.1 & 288.4 & 2.9\% & 6/10\\
+10 & 144.7 & 142.3 & 232.0 & 225.8 & 2.7\% & 7/10\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 25.}{Medians with the hull solver, three steps and eight-item
+tiles. Median wall time fell by 0.5--2.9\%. Six or seven wins in ten
+pairs give limited evidence for a repeatable end-to-end gain.}
+
+Forcing NEON push in a separate study raised median wall time by 2.1\%
+at one worker and 4.2\% at four. It saved 1.6\% at ten. All 7,307,000 saved
+scores and 7,307 ranks matched in both studies. Eight comparisons across
+widths, directions and losses also matched every unrounded parameter,
+score and rank against portable C on this build.
+
+\where[Reproduction]{See hardware-aware diffusion in \code{benchmark/README.md}
+for commands, raw files, independent kernel controls and full-precision checks.}
 \end{document}

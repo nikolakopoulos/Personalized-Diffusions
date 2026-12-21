@@ -213,6 +213,8 @@ int main(int argc, char **argv) {
     if (!isfinite(tolerance) || tolerance <= 0 || (tol && *end))
         fail("Invalid PERDIF_GAP_TOL");
     options_t o = parse_options(argc, argv, false);
+    if (o.width_name || o.push_name || o.pull_name)
+        fail("Use perdif_compare hardware for width and sparse kernel comparisons");
     if (o.reuse_walks)
         fail("-reuse_walks only applies to perdif_learn");
     if (o.solver_name)

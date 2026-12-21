@@ -167,6 +167,40 @@ class PerDif(unittest.TestCase):
                     self.assertEqual((reference / name).read_bytes(), (batch / name).read_bytes(),
                                      name)
 
+    def test_batch_widths_and_sparse_kernels(self):
+        # Two complete 16-user groups and a partial group. Compare every
+        # output file with the default run, including selection predictions.
+        self.repeat_users(35)
+        for program in ("learn", "mselect"):
+            args = ["-usr_threads=3", "-max_walk=6", "-save_vals"]
+            baseline = self.root / program / "default"
+            self.command(program, *args, f"-output_dir={baseline}")
+            tsv = program + ".tsv"
+            meta = self.metadata(baseline / tsv)
+            keys = {"batch_width", "push_kernel", "pull_kernel", "sparse_backend"}
+            self.assertTrue(keys.isdisjoint(meta))
+            expected = {p.relative_to(baseline): p.read_bytes() for p in baseline.rglob("*")
+                        if p.is_file() and p.name != tsv}
+            for width, direction in (("1", "push"), ("4", "pull"), ("8", "pull"),
+                                     ("16", "auto"), ("auto", "push")):
+                with self.subTest(program=program, width=width):
+                    out = self.root / program / width
+                    self.command(program, *args, f"-output_dir={out}", f"-traversal={direction}",
+                                 f"-batch_width={width}", "-push_kernel=portable", "-pull_kernel=native")
+                    run = self.metadata(out / tsv)
+                    self.assertEqual((run["batch_width"], run["push_kernel"], run["pull_kernel"]),
+                                     (width, "portable", "native"))
+                    self.assertIn(run["sparse_backend"], ("portable", "neon", "avx2", "avx512"))
+                    self.assertEqual(expected, {p: (out / p).read_bytes() for p in expected})
+
+    def test_bad_sparse_options(self):
+        for program in ("learn", "mselect"):
+            for option in ("-batch_width=0", "-batch_width=2", "-batch_width=8x",
+                           "-push_kernel=neon", "-pull_kernel="):
+                self.command(program, option, success=False)
+            for option in ("-batch_width=auto", "-push_kernel=auto", "-pull_kernel=portable"):
+                self.command(program, "-reference", option, success=False)
+
     def test_reuse_walks_and_fallbacks(self):
         # User 1 adds validation out of order. User 2 ties at 0.25 after
         # one step. User 3 has no additional item in the test history.

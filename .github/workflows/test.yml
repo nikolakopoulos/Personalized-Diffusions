@@ -25,6 +25,7 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DPERDIF_BUILD_BENCHMARKS=ON \
+            -DPERDIF_DISABLE_SIMD=${{ matrix.shared == 'OFF' && 'ON' || 'OFF' }} \
             -DPERDIF_TEST_YAHOO=${{ matrix.shared }} -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic"
           cmake --build build --parallel 2
       - name: Test and check the synthetic workload

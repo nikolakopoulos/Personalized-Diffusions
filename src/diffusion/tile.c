@@ -21,15 +21,15 @@ void perdif_walk_tile_free(perdif_walk_tile *tile) {
 // many gathers on different test candidate sets. Step zero is implicit.
 static void populate(perdif_walk_tile *tile, perdif_workspace *w) {
     size_t n = w->nodes, k = w->k;
-    for (size_t start = 0; start < tile->count; start += WIDTH) {
-        size_t lanes = tile->count - start < WIDTH ? tile->count - start : WIDTH;
-        size_t width = lanes == 1 ? 1 : WIDTH;
+    for (size_t start = 0; start < tile->count; start += w->capacity) {
+        size_t lanes = tile->count - start < w->capacity ? tile->count - start : w->capacity;
+        size_t width = pd_lanes(w, lanes);
         double *x = w->state, *y = x + width * n;
         memset(x, 0, width * n * sizeof(*x));
         for (size_t l = 0; l < lanes; ++l)
             x[width * tile->ids[start + l] + l] = 1;
         for (size_t t = 0; t < k; ++t) {
-            pd_advance_block(tile->model, width, x, y);
+            pd_step(tile->model, w, width, x, y);
             for (size_t l = 0; l < lanes; ++l) {
                 double *row = tile->responses + ((start + l) * k + t) * n;
                 for (size_t i = 0; i < n; ++i)

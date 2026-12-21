@@ -52,6 +52,16 @@ typedef enum {
     PERDIF_TRAVERSAL_AUTO      /**< Choose per step using sampled active edge coverage. */
 } perdif_traversal;
 
+/** Independent policies for eight-lane sparse push and pull. */
+typedef enum {
+    PERDIF_KERNEL_AUTO = 0, /**< Use a measured fast path when applicable. */
+    PERDIF_KERNEL_PORTABLE, /**< Use the C kernel, allowing compiler vectorization. */
+    PERDIF_KERNEL_NATIVE    /**< Prefer CPU intrinsics, with a portable fallback. */
+} perdif_kernel;
+
+/** Best available eight-lane implementation for NATIVE, as a static string. */
+PERDIF_API const char *perdif_sparse_backend(void);
+
 /** Simplex projection for batched fitting. The scalar API stays on BASELINE. */
 typedef enum {
     PERDIF_PROJECTION_AUTO = 0, /**< Verified reuse with SIMD when compiled in. */
@@ -186,6 +196,15 @@ typedef struct perdif_workspace perdif_workspace;
  */
 PERDIF_API perdif_status perdif_workspace_create(
     perdif_workspace **out, size_t n_nodes, size_t k);
+/**
+ * Select the number of queries processed together (1, 4, 8 or 16), or zero
+ * for adaptive batching. Singletons always use scalar propagation. Only
+ * eight-lane steps use explicit SIMD. Push and pull may differ. The original
+ * constructor selects eight lanes and AUTO for both directions.
+ */
+PERDIF_API perdif_status perdif_workspace_create_ex(
+    perdif_workspace **out, size_t n_nodes, size_t k, size_t batch_width,
+    perdif_kernel push, perdif_kernel pull);
 PERDIF_API void perdif_workspace_free(perdif_workspace *workspace);
 
 /**
