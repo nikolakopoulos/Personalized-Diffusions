@@ -52,11 +52,24 @@ typedef enum {
     PERDIF_PROJECTION_REUSE     /**< Verified reuse with portable C kernels. */
 } perdif_projection;
 
+/** Numerical method for batched fitting. */
+typedef enum {
+    PERDIF_SOLVER_PROJECTED = 0, /**< Projected gradient, the default for all existing calls. */
+    PERDIF_SOLVER_HULL           /**< Pairwise Frank-Wolfe for mixtures of diffusion profiles. */
+} perdif_solver;
+
+/** Optional per-user record. A hull request with used == PROJECTED restarted. */
+typedef struct {
+    perdif_solver used; /**< Solver that returned the coefficients. */
+    size_t transfers;   /**< Completed hull transfers, including before any restart. */
+} perdif_solver_info;
+
 typedef enum {
     PERDIF_STOP_TOLERANCE = 0,  /**< Maximum coordinate change at most 1e-6. */
     PERDIF_STOP_LIMIT,          /**< 10,000 iterations without satisfying tolerance. */
     PERDIF_STOP_ZERO_CURVATURE, /**< Squared Gram norm zero in working precision. */
-    PERDIF_STOP_SINGLE_BEST     /**< Exhaustively compared the individual lengths. */
+    PERDIF_STOP_SINGLE_BEST,    /**< Exhaustively compared the individual lengths. */
+    PERDIF_STOP_GAP             /**< Hull solution passed the absolute gap check. */
 } perdif_stop_reason;
 
 /**
@@ -190,6 +203,27 @@ PERDIF_API perdif_status perdif_fit_batch_ex(
     const perdif_query *queries, size_t count, perdif_strategy strategy,
     perdif_loss loss, double *theta, double *mu, perdif_projection projection,
     perdif_diagnostics *diagnostics);
+
+/**
+ * Explicit solver selection with the same arrays as perdif_fit_batch_ex.
+ * Pass NULL or count records for each of diagnostics and info independently.
+ *
+ * PROJECTED is equivalent to perdif_fit_batch_ex. HULL requires DICTIONARY,
+ * PPR or HK. It allows exact zero profile weights and can change test ranks.
+ * A zero design keeps the uniform profile mixture. Otherwise a hull result
+ * must have simplex violation and an estimated absolute dual gap <= 1e-12.
+ * An unresolved fit restarts projected gradient from uniform weights with
+ * the supplied projection policy. Check info[i].used to detect a restart.
+ *
+ * Diagnostics describe the solver that returned the fit. For HULL, iterations
+ * counts mass transfers, max_change is the last transfer (zero if none),
+ * and projections_reused is zero. The gap is in unaveraged loss units.
+ */
+PERDIF_API perdif_status perdif_fit_batch_with_solver(
+    const perdif_model *model, perdif_workspace *workspace,
+    const perdif_query *queries, size_t count, perdif_strategy strategy,
+    perdif_loss loss, double *theta, double *mu, perdif_solver solver,
+    perdif_projection projection, perdif_diagnostics *diagnostics, perdif_solver_info *info);
 
 /** Mix walks using count × (K + 1) weights. Return count × r scores.
  * Set candidates to {NULL, 0} for every request to return count × n_nodes

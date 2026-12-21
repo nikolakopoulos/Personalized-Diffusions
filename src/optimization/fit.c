@@ -6,6 +6,7 @@
 */
 
 #include "optimization/fit.h"
+#include "optimization/hull.h"
 #include "optimization/quadratic.h"
 
 #include <limits.h>
@@ -200,6 +201,13 @@ static const double *design_matrix(pd_fit_workspace *w, const double *walks) {
     return w->design;
 }
 
+static void expanded_system(pd_fit_workspace *w, const double *X) {
+    const int rows = w->rows, steps = w->steps, n = w->n;
+    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, n, steps, 1.0,
+                X, steps, w->basis, n, 0.0, w->scores, n);
+    pd_quadratic(w->scores, rows, n, false, w->loss, w->system);
+}
+
 static perdif_status run(pd_fit_workspace *w, const double *walks, double *theta,
                          perdif_projection mode, perdif_diagnostics *d) {
     const int rows = w->rows, steps = w->steps, n = w->n;
@@ -212,9 +220,7 @@ static perdif_status run(pd_fit_workspace *w, const double *walks, double *theta
 
     const double *X = design_matrix(w, walks);
     if (w->scores) {
-        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, n, steps, 1.0,
-                    X, steps, w->basis, n, 0.0, w->scores, n);
-        pd_quadratic(w->scores, rows, n, false, w->loss, w->system);
+        expanded_system(w, X);
     } else if (w->reduced) {
         pd_quadratic(X, rows, steps, true, w->loss, w->reduced);
         pd_transform(steps, n, w->basis, w->reduced, w->system);
@@ -232,6 +238,107 @@ static perdif_status run(pd_fit_workspace *w, const double *walks, double *theta
                     theta, 1);
     if (d)
         d->objective = squared_error(w, walks, theta);
+    return PERDIF_OK;
+}
+
+// Check the actual returned walk weights, even when diagnostics are disabled.
+// The reduced path needs only G and b. On the explicit path take the gradient
+// from residuals against the candidate design, independent of the profile Gram.
+static bool verify_hull(const pd_fit_workspace *w, const double *x, const double *theta,
+                        perdif_diagnostics *d) {
+    const int s = w->steps, n = w->n;
+    double g[2 * GRID_POINTS] = {0}, mass = 0, total = 0, minimum = INFINITY;
+    for (int j = 0; j < n; ++j) {
+        if (!isfinite(x[j]) || x[j] < 0)
+            return false;
+        mass += x[j];
+    }
+    for (int k = 0; k < s; ++k) {
+        if (!isfinite(theta[k]) || theta[k] < 0)
+            return false;
+        total += theta[k];
+    }
+    d->feasibility = fabs(mass - 1.0);
+    if (d->feasibility > 1e-12 || fabs(total - 1.0) > 1e-12)
+        return false;
+
+    if (w->reduced) {
+        const double *G = w->reduced, *b = G + s * s;
+        for (int k = 0; k < s; ++k) {
+            double grad = b[k];
+            for (int l = 0; l < s; ++l)
+                grad += 2.0 * G[k * s + l] * theta[l];
+            for (int j = 0; j < n; ++j)
+                g[j] += w->basis[k * n + j] * grad;
+        }
+    } else {
+        for (int i = 0; i < w->rows; ++i) {
+            double residual = i == 0 || w->loss == PERDIF_PAIRWISE ? -1.0 : 0.0;
+            for (int k = 0; k < s; ++k)
+                residual += w->design[(size_t)i * s + k] * theta[k];
+            for (int j = 0; j < n; ++j)
+                g[j] += 2.0 * w->scores[(size_t)i * n + j] * residual;
+        }
+    }
+    for (int j = 0; j < n; ++j)
+        minimum = fmin(minimum, g[j]);
+    d->dual_gap = 0;
+    for (int j = 0; j < n; ++j)
+        d->dual_gap += x[j] * (g[j] - minimum);
+    return isfinite(d->dual_gap) && d->dual_gap <= 1e-12;
+}
+
+// Reuse the prepared layout. Short walks operate on the columns of B.
+// Otherwise the columns of XB already represent those vertices, so the
+// same pairwise line search can use the profile quadratic with B = I.
+static bool try_hull(pd_fit_workspace *w, const double *walks, double *theta,
+                     perdif_diagnostics *d) {
+    const int s = w->steps, n = w->n;
+    const double *X = design_matrix(w, walks);
+    if (w->reduced)
+        pd_quadratic(X, w->rows, s, true, w->loss, w->reduced);
+    else
+        expanded_system(w, X);
+    const int dim = w->reduced ? s : n;
+    const double *H = w->reduced ? w->reduced : w->system;
+    const double *b = H + dim * dim;
+    double x[2 * GRID_POINTS];
+    bool flat = true;
+    for (int i = 0; i < dim; ++i)
+        flat = flat && H[i * dim + i] == 0 && b[i] == 0;
+    if (flat) {
+        d->reason = PERDIF_STOP_ZERO_CURVATURE;
+        for (int j = 0; j < n; ++j)
+            x[j] = 1.0 / n;
+    } else {
+        d->reason = PERDIF_STOP_GAP;
+        if (!pd_hull(H, b, w->reduced ? w->basis : NULL, dim, n, 5e-13, x,
+                     &d->iterations, &d->max_change))
+            return false;
+    }
+    cblas_dgemv(CblasRowMajor, CblasNoTrans, s, n, 1.0, w->basis, n, x, 1, 0.0, theta, 1);
+    return verify_hull(w, x, theta, d);
+}
+
+perdif_status pd_fit_run_hull(pd_fit_workspace *w, const double *walks, double *theta,
+                               perdif_projection mode, perdif_diagnostics *d,
+                               perdif_solver_info *info) {
+    if (!w || !w->basis || !walks || !theta || (unsigned)mode > PERDIF_PROJECTION_REUSE)
+        return PERDIF_INVALID_ARGUMENT;
+    if (check_walks(walks, (size_t)w->rows * w->steps) != PERDIF_OK)
+        return PERDIF_NUMERICAL_ERROR;
+    perdif_diagnostics attempt = {0};
+    bool accepted = try_hull(w, walks, theta, &attempt);
+    if (info) {
+        info->used = accepted ? PERDIF_SOLVER_HULL : PERDIF_SOLVER_PROJECTED;
+        info->transfers = attempt.iterations;
+    }
+    if (!accepted)
+        return run(w, walks, theta, mode, d); // Cold restart, including the requested projection.
+    if (d) {
+        *d = attempt;
+        d->objective = squared_error(w, walks, theta);
+    }
     return PERDIF_OK;
 }
 

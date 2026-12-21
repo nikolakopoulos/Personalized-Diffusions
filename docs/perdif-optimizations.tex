@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, verified projections and experimental solvers},
+ pdfsubject={Batched walks, simplex projection and the production convex-hull solver},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -61,7 +61,7 @@
 \color{Ink}
 \pdfbookmark[1]{Overview}{overview}
 {\sffamily\bfseries\fontsize{26}{31}\selectfont Efficient fitting and scoring in PerDif\par}
-{\sffamily\large\color{Teal}Batched graph walks, simplex projection and solver experiments\par}
+{\sffamily\large\color{Teal}Batched graph walks, simplex projection and convex-hull fitting\par}
 \medskip
 \lbl{Abstract.}
 PerDif learns a distribution over walk lengths for each user. The C implementation
@@ -73,8 +73,8 @@ relative to the scalar path with text input. All 87,684 target ranks agreed
 with the scalar implementation. Phase III reuses verified active sets and reports
 a bound on further loss reduction. With one worker, Dictionary
 compute time fell from 6.46 to 4.05 seconds relative to the batched baseline.
-In Phase IV, a convex-hull solver sped up walks, fitting and scoring combined by
-$2.82\times$ on the three-step one-hot task. It changed 15 of 7,307 target ranks.
+The optional hull solver in version 1.3 cut one-worker wall time from 4.24 to
+1.66 seconds on the three-step one-hot task. Fifteen of 7,307 ranks changed.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -112,7 +112,7 @@ candidates and form the dictionary quadratic from walk inner products.
 again, vectorize independent operations and measure the final optimality gap.
 
 \textbf{IV. Compare solvers.} Pages 10--12 examine early stopping and two methods
-that start at the best individual profile. The library retains projected gradient.
+that start at the best individual profile. Pages 13--14 cover the production option.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -598,7 +598,7 @@ Use the Python trials for timings. The C comparisons include diagnostics.
 \section{Can we avoid most projections?}
 Phase III makes a projected step cheaper. Phase IV asks how many steps we
 can avoid, and what changes when we do. These experiments use a separate
-program. The library keeps its original solver and stopping rules.
+program. The library retains projected gradient as its default.
 
 \subsection{IV-A  /  Stop early when the gap is small}
 After every 16 completed projections, the next gradient product is already
@@ -669,7 +669,7 @@ It can make very slow progress on nearly flat problems. We cap it at
 Adding $B_3$ lets the face solve reach the interior minimum. Moving mass from
 $B_1$ to $B_3$ restricts the next step to a parallel segment ending at $T$.}
 
-\where[Code]{\code{benchmark/solvers/} and the optional gap test in \code{src/optimization/quadratic.h}.}
+\where[Code]{\code{benchmark/solvers/active.c}, \code{src/optimization/hull.c} and \code{src/optimization/quadratic.h}.}
 \newpage
 \section{What determines the speedup?}
 On the three-step Yahoo Dictionary problem, the best individual profile
@@ -786,7 +786,132 @@ solver_study --reps 0 --max-walk 10 --json longer.json
 solver_study --reps 0 --gap-tol 1e-10 --json tight.json
 solver_study --reps 0 --gap-tol 1e-7 --json loose.json
 \end{Verbatim}
-Keep projected gradient for reproducing earlier runs. We recommend evaluating the hull method on more graphs and splits before offering it as an option.
+For the independent production measurements, including worker scheduling and file I/O, see pages~13--14. Use projected gradient to reproduce earlier runs.
 
 \where[Data]{Protocol and individual trials in \code{benchmark/README.md} and \code{benchmark/results/solvers-*.json}.}
+\newpage
+\section{Opting in to the hull solver}
+Version 1.3 offers the hull method in the learner and the batch C API.
+Projected gradient remains the default. Different stopping rules and the
+absence of a weight floor in the hull method can change test ranks.
+
+\subsection{One algorithm, two matrix layouts}
+Let $Z=XB$ denote the candidate scores of the $d$ profiles. Transferring
+mass from profile $i$ to $j$ changes $x$ along $u=e_j-e_i$, so it changes
+the predictions along $Zu$. Both layouts give the same curvature in
+exact arithmetic,
+\[
+   \|Zu\|_2^2=(B_j-B_i)^\top G(B_j-B_i)=u^\top Q u.
+\]
+\textbf{Short walks.} When $s=K+1<\min(r,d)$ the kernel uses $G$ and
+$B$ directly. It avoids constructing $Q$ for accepted fits. The final check
+forms $B^\top(2G\theta+b)$ at the returned $\theta=Bx$.
+
+\textbf{Long walks or small candidate sets.} The existing explicit path
+already forms $Z$ and $Q$. The same transfer kernel now works in profile
+coordinates with identity vertices. Each transfer costs $O(d^2)$, and the
+final check evaluates $2Z^\top(X\theta-y)$ from residuals. This keeps the
+quadratic dimension at most 30 even when $K$ exceeds the research driver's
+limit of 29. Walk storage and the cost of constructing $Z$ still depend on $K$.
+
+\subsection{Accept or restart, separately for each user}
+The internal gap target is $5\times10^{-13}$. We check the recovered walk
+weights and the profile mixture for finite, nonnegative entries and unit
+mass to $10^{-12}$. We also require an estimated gap at most $10^{-12}$.
+These checks run even if the caller requests no diagnostics. A zero design
+keeps the uniform profile mixture.
+
+If a check fails, a transfer stalls or the gap remains too large after 4,096
+transfers, the learner discards the attempt. It restarts projected gradient
+from uniform weights with the requested projection policy. A five-node
+test reaches the cap. Its saved predictions, weights, metrics and projected
+diagnostics match a direct projected run under both tested policies.
+
+\subsection{Selecting the method}
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+./perdif_learn -strategy=dictionary -max_walk=3 -solver=hull \
+  -diagnostics -output_dir=data/out/hull-k3
+\end{Verbatim}
+Use \code{dictionary}, \code{ppr} or \code{hk} with either loss. In C the same
+one-hot Dictionary fit takes this form.
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+status = perdif_fit_batch_with_solver(
+    model, work, train, n, PERDIF_DICTIONARY, PERDIF_RMSE, theta, mu,
+    PERDIF_SOLVER_HULL, PERDIF_PROJECTION_AUTO, diagnostics, info);
+\end{Verbatim}
+On success, \code{info[i].used} identifies the solver that returned the fit
+and \code{info[i].transfers} includes work before a restart. Each optional
+array has $n$ records. A projected restart retains its own stopping rule
+and can return a larger gap.
+
+\where[Implementation]{\code{src/optimization/hull.c}, \code{src/optimization/fit.c} and \code{docs/library.md}.}
+\newpage
+\section{Production measurements}
+We timed the complete learner on the Yahoo Dictionary split at $K=3$.
+Each trial uses two fresh processes with a warm candidate cache. Starting
+order alternates over four pairs. The machine and compiler match page~5.
+Each worker uses one workspace and the BLAS thread limit is one.
+
+\subsection{Time to fit, evaluate and write the results}
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
+\toprule
+& & \multicolumn{3}{c}{\textbf{Compute (s)}} &
+\multicolumn{3}{c}{\textbf{Wall time (s)}}\\
+\cmidrule(lr){3-5}\cmidrule(l){6-8}
+\textbf{Loss} & \textbf{Workers} & \textbf{Projected} & \textbf{Hull} & \textbf{Gain} &
+\textbf{Projected} & \textbf{Hull} & \textbf{Gain}\\
+\midrule
+One-hot & 1 & 3.984 & 1.404 & $2.84\times$ & 4.238 & 1.662 & $2.55\times$\\
+ & 10 & 0.800 & 0.238 & $3.36\times$ & 1.073 & 0.529 & $2.03\times$\\
+\addlinespace[4pt]
+Pairwise & 1 & 1.765 & 1.470 & $1.20\times$ & 2.013 & 1.718 & $1.17\times$\\
+ & 10 & 0.291 & 0.255 & $1.14\times$ & 0.565 & 0.524 & $1.08\times$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 9.}{Medians and ratios of unrounded medians. Compute covers worker
+execution including evaluation. Wall time also includes process startup, input
+and ordinary output files. Neither timer includes the cache build.}
+
+The initial profile passed for 6,743 users with one-hot loss and 7,306 with
+pairwise loss. The hull solver made 4,644 transfers and one transfer,
+respectively. The projected solver already spent less time on pairwise fits.
+With ten workers, input alone took about a quarter second per launch.
+
+\subsection{Check ranks before rounding}
+The batch API comparison checks 7,307,000 test scores per configuration.
+No fit needed a restart and no target crossed the top-ten cutoff.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{\textbf{One-hot}} & \multicolumn{2}{c}{\textbf{Pairwise}}\\
+\cmidrule(lr){3-4}\cmidrule(l){5-6}
+\textbf{Family} & \textbf{$K$} & \textbf{Moved} & \textbf{Max $|\Delta$score$|$} &
+\textbf{Moved} & \textbf{Max $|\Delta$score$|$}\\
+\midrule
+Dictionary & 3 & 15 & $9.34\times10^{-5}$ & 0 & $4.88\times10^{-5}$\\
+PageRank & 3 & 0 & $1.11\times10^{-5}$ & 0 & $1.36\times10^{-11}$\\
+Heat kernel & 3 & 14 & $8.44\times10^{-5}$ & 0 & $4.40\times10^{-5}$\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 10.}{Moved counts target ranks that changed, including misses.
+Each change was one place. The separate ten-step Dictionary check reproduced
+the 37 changes and the small NDCG decrease in Table~8.}
+
+\subsection{Reproduce with the installed solver code}
+\begin{Verbatim}[fontsize=\small,frame=lines,rulecolor=\color{Rule},framesep=5pt]
+make -j2 all perdif_compare
+python3 benchmark/hull.py --threads 1 --reps 4 --json hull.json
+./perdif_compare hull -strategy=dictionary -max_walk=3
+\end{Verbatim}
+Use \code{--threads 10} for ten workers. For pairwise loss use \code{--pairwise}
+in Python and \code{-bpr\_fit} in C. Each timed run must reproduce its solver's
+printed weights and metrics from an untimed diagnostic pass.
+
+\where[Data]{See \code{benchmark/README.md} and \code{benchmark/results/hull-*} for all commands and raw trials.}
 \end{document}

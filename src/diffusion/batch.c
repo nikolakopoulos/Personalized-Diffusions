@@ -218,7 +218,20 @@ perdif_status perdif_fit_batch_ex(const perdif_model *m, perdif_workspace *w,
                                   const perdif_query *q, size_t count, perdif_strategy strategy,
                                   perdif_loss loss, double *theta, double *mu,
                                   perdif_projection projection, perdif_diagnostics *diagnostics) {
+    return perdif_fit_batch_with_solver(m, w, q, count, strategy, loss, theta, mu,
+                                        PERDIF_SOLVER_PROJECTED, projection, diagnostics, NULL);
+}
+
+perdif_status perdif_fit_batch_with_solver(
+    const perdif_model *m, perdif_workspace *w, const perdif_query *q, size_t count,
+    perdif_strategy strategy, perdif_loss loss, double *theta, double *mu,
+    perdif_solver solver, perdif_projection projection, perdif_diagnostics *diagnostics,
+    perdif_solver_info *info) {
     if (!valid_batch(m, w, q, count) || !theta ||
+        (unsigned)solver > PERDIF_SOLVER_HULL ||
+        (solver == PERDIF_SOLVER_HULL && strategy != PERDIF_DICTIONARY &&
+         strategy != PERDIF_PPR && strategy != PERDIF_HK) ||
+        (info && count > SIZE_MAX / sizeof(*info)) ||
         (unsigned)projection > PERDIF_PROJECTION_REUSE ||
         (diagnostics && count > SIZE_MAX / sizeof(*diagnostics)))
         return PERDIF_INVALID_ARGUMENT;
@@ -233,8 +246,16 @@ perdif_status perdif_fit_batch_ex(const perdif_model *m, perdif_workspace *w,
             return status;
         for (size_t l = 0; l < n; ++l) {
             double *weights = theta + (i + l) * steps;
-            status = pd_fit_run_ex(w->fit, w->walks + l * steps * w->rows, weights,
-                                   projection, diagnostics ? &diagnostics[i + l] : NULL);
+            const double *walks = w->walks + l * steps * w->rows;
+            perdif_diagnostics *d = diagnostics ? diagnostics + i + l : NULL;
+            perdif_solver_info *record = info ? info + i + l : NULL;
+            if (solver == PERDIF_SOLVER_HULL) {
+                status = pd_fit_run_hull(w->fit, walks, weights, projection, d, record);
+            } else {
+                status = pd_fit_run_ex(w->fit, walks, weights, projection, d);
+                if (record)
+                    *record = (perdif_solver_info){.used = PERDIF_SOLVER_PROJECTED};
+            }
             if (status != PERDIF_OK)
                 return status;
             if (mu)

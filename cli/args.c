@@ -38,7 +38,10 @@ static void usage(bool selection) {
     else
         puts("  -strategy=NAME    single-best (default), free, dictionary, hk or ppr\n"
              "  -bpr_fit          Use pairwise fitting instead of squared rating error\n"
+             "  -solver=NAME      projected (default) or hull, batch only\n"
+             "                    Hull requires dictionary, hk or ppr\n"
              "  -projection=MODE  auto (default), baseline or reuse (batch only)\n"
+             "                    With hull, applies only to projected fallback fits\n"
              "  -diagnostics      Write per-user fit diagnostics (batch only)\n"
              "  -save_vals        Write test scores for each user and candidate");
 }
@@ -74,6 +77,7 @@ options_t parse_options(int argc, char **argv, bool selection) {
                                             {"reference", no_argument, NULL, 'r'},
                                             {"strategy", required_argument, NULL, 's'},
                                             {"bpr_fit", no_argument, NULL, 'b'},
+                                            {"solver", required_argument, NULL, 'S'},
                                             {"projection", required_argument, NULL, 'p'},
                                             {"diagnostics", no_argument, NULL, 'D'},
                                             {"save_vals", no_argument, NULL, 'v'},
@@ -89,11 +93,12 @@ options_t parse_options(int argc, char **argv, bool selection) {
                       .user_threads = cpus > 0 ? (size_t)cpus : 1,
                       .strategy = strategies[0].strategy,
                       .strategy_name = strategies[0].name,
+                      .solver = PERDIF_SOLVER_PROJECTED,
                       .loss = PERDIF_RMSE};
 
     int opt;
     while ((opt = getopt_long_only(argc, argv, "h", options, NULL)) != -1) {
-        if (selection && (opt == 'b' || opt == 's' || opt == 'p' || opt == 'D'))
+        if (selection && (opt == 'b' || opt == 's' || opt == 'S' || opt == 'p' || opt == 'D'))
             fail("Fitting options only apply to perdif_learn");
         switch (opt) {
         case 'k':
@@ -117,6 +122,15 @@ options_t parse_options(int argc, char **argv, bool selection) {
         }
         case 'b':
             args.loss = PERDIF_PAIRWISE;
+            break;
+        case 'S':
+            if (!strcmp(optarg, "projected"))
+                args.solver = PERDIF_SOLVER_PROJECTED;
+            else if (!strcmp(optarg, "hull"))
+                args.solver = PERDIF_SOLVER_HULL;
+            else
+                fail("Unknown solver: %s", optarg);
+            args.solver_name = optarg;
             break;
         case 'p':
             if (!strcmp(optarg, "auto"))
@@ -171,8 +185,11 @@ options_t parse_options(int argc, char **argv, bool selection) {
         fail("Unexpected argument: %s", argv[optind]);
     if (selection && args.save_scores && args.k < VALIDATION_STEP)
         fail("-save_vals requires -max_walk >= %d", VALIDATION_STEP);
-    if (args.reference && (args.projection_name || args.diagnostics))
-        fail("-projection and -diagnostics are incompatible with -reference");
+    if (args.reference && (args.solver_name || args.projection_name || args.diagnostics))
+        fail("-solver, -projection and -diagnostics are incompatible with -reference");
+    if (args.solver == PERDIF_SOLVER_HULL && args.strategy != PERDIF_DICTIONARY &&
+        args.strategy != PERDIF_PPR && args.strategy != PERDIF_HK)
+        fail("-solver=hull requires -strategy=dictionary, hk or ppr");
     if (!args.projection_name) {
         args.projection = args.reference ? PERDIF_PROJECTION_BASELINE : PERDIF_PROJECTION_AUTO;
         args.projection_name = args.reference ? "baseline" : "auto";

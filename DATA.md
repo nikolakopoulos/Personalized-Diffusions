@@ -91,6 +91,19 @@ In the following table, `<model>` is the entire input model filename. Parameter 
 
 The `w0`, `w1`, … prefixes index the sorted model filenames, starting at zero. Each run replaces files with matching names. Use a fresh `-output_dir` for every configuration you want to keep.
 
+### Choose a solver
+
+The batched learner defaults to projected gradient. For `dictionary`, `ppr` and `hk`, use `-solver=hull` to fit a convex mixture of profiles by transferring weight between them. Both the default squared loss and `-bpr_fit` support this option. The solver can change test scores and ranks, so keep the output directories separate.
+
+```sh
+./perdif_learn -strategy=dictionary -max_walk=3 -solver=projected -diagnostics -output_dir=data/out/projected
+./perdif_learn -strategy=dictionary -max_walk=3 -solver=hull -diagnostics -output_dir=data/out/hull
+```
+
+An explicit `-solver` adds the requested solver to `learn.tsv` under the key `solver`. Omit the flag to preserve the previous metadata format. The flag is unavailable with `-reference` and `perdif_mselect`.
+
+A hull fit must pass the feasibility and absolute gap checks at 10⁻¹². If the checks fail, progress stalls or 4,096 transfers leave the fit unresolved, the learner restarts projected gradient from uniform weights for that user. With `-solver=hull`, `-projection` selects the policy for these retries. Use the per-user diagnostics below to identify them.
+
 ### Fit diagnostics
 
 To inspect convergence on the validation candidates, run
@@ -114,12 +127,21 @@ With `-diagnostics`, each model gets the following columns. Computing them leave
 | Column | Meaning |
 | --- | --- |
 | `user` | Zero-based user index matching the test results. |
-| `iterations` | Number of projected gradient steps. |
-| `projections_reused` | Steps that accepted the previous active set. |
-| `reason` | `tolerance` for a maximum coordinate change at most 10⁻⁶, `limit` for 10,000 steps without reaching tolerance, `zero-curvature` for a zero squared Gram norm, or `single-best` for exhaustive walk-length selection. |
+| `iterations` | Number of steps taken by the solver that returned the fit. A hull step transfers weight between profiles. |
+| `projections_reused` | Projected steps that accepted the previous active set. Always zero for hull solutions. |
+| `reason` | `tolerance` for a maximum coordinate change at most 10⁻⁶, `limit` for 10,000 steps without reaching tolerance, `zero-curvature` for a zero squared Gram norm, `single-best` for exhaustive walk-length selection, or `gap` for a certified hull solution. |
 | `max_change` | Largest absolute coordinate change in the final step, or zero if no steps ran. |
 | `objective` | Full sum of squared residuals for the selected fitting loss. |
 | `dual_gap` | Upper bound on the remaining objective improvement for a feasible simplex point *x*, computed as *x*ᵀ*g* − min(*g*) with gradient *g*. |
 | `feasibility` | Larger of the absolute deviation of the weight sum from 1 and the largest violation of nonnegativity. |
+
+With `-solver=hull -diagnostics`, each row has two additional columns.
+
+| Column | Meaning |
+| --- | --- |
+| `solver` | `hull` for a successful hull fit or `projected` for a fallback. |
+| `transfers` | Completed hull transfers, including those before a restart. For a fallback, `iterations` counts only the projected steps. |
+
+A `gap` row can have zero transfers when the best individual profile already passes the checks. If all candidates are unreachable, the learner keeps the uniform profile mixture and reports `zero-curvature`.
 
 For `free`, *x* contains walk-length weights. For `ppr`, `hk` and `dictionary`, it contains profile mixture weights. For `single-best`, a zero gap means the selected length is optimal among individual lengths. It says nothing about the improvement possible with mixtures.

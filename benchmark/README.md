@@ -2,7 +2,7 @@
 
 ## Yahoo end-to-end comparison
 
-See [projection benchmarks](#projection-benchmarks) for equivalent implementations and [experimental solvers](#experimental-solvers) for methods that can change ranks. The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
+See [projection benchmarks](#projection-benchmarks) for equivalent implementations and [production hull benchmarks](#production-hull-solver) to measure speed and rank changes. The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
 
 ```sh
 make -j2
@@ -95,16 +95,60 @@ for method in ppr hk dictionary; do
 done
 ```
 
+## Production hull solver
+
+Use [hull.py](hull.py) to compare the installed learner's two solver choices. Both runs use the same executable, profile family, loss, candidates, projection policy and worker count. For the earlier four-method study, see [experimental solvers](#experimental-solvers).
+
+```sh
+make -j2 all perdif_compare
+for n in 1 10; do
+    python3 benchmark/hull.py --threads "$n" --reps 4 --json "hull-onehot-m4-$n.json"
+    python3 benchmark/hull.py --threads "$n" --reps 4 --pairwise --json "hull-pairwise-m4-$n.json"
+done
+```
+
+The default workload uses three steps and the combined Dictionary. To change it, pass `--strategy ppr`, `--strategy hk`, `--max-walk K` or `--input-dir PATH`. For CMake use `--bin-dir build`. The timing driver needs only `perdif_learn`. Use `--reps 0` for diagnostic checks only.
+
+**Protocol.** The driver checks the input manifest when present, requests one BLAS thread, primes a temporary candidate cache and requires both cache hits on subsequent runs. An untimed diagnostic run per solver checks the certificate of every accepted hull solution and counts restarts. Each timed pair launches two fresh processes with alternating order. Both omit diagnostics and score dumps. Each process must reproduce its own diagnostic pass's printed weights, continuations and per-user metrics. Rank changes between solvers are expected. The JSON records the host, executable and manifest hashes, actual worker count, diagnostics summaries, printed metrics, raw timings and medians.
+
+**Timing.** Compute measures worker execution, including validation walks, fitting, any retries, test scoring and evaluation. Wall time also includes startup, reading the data and writing results. Speedups divide the unrounded projected median by the hull median. These runs used the default Make build with Apple Clang 21.0.0, Accelerate and macOS 27.2.1 on an Apple M4 with 16 GiB of memory. The four links lead to the individual trials.
+
+| Loss | Workers | Projected compute | Hull compute | Compute speedup | Projected wall | Hull wall | Wall speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [One-hot](results/hull-onehot-m4-1.json) | 1 | 3.984 s | 1.404 s | 2.84× | 4.238 s | 1.662 s | 2.55× |
+| [One-hot](results/hull-onehot-m4-10.json) | 10 | 0.800 s | 0.238 s | 3.36× | 1.073 s | 0.529 s | 2.03× |
+| [Pairwise](results/hull-pairwise-m4-1.json) | 1 | 1.765 s | 1.470 s | 1.20× | 2.013 s | 1.718 s | 1.17× |
+| [Pairwise](results/hull-pairwise-m4-10.json) | 10 | 0.291 s | 0.255 s | 1.14× | 0.565 s | 0.524 s | 1.08× |
+
+At three steps the best individual profile already passed the test for 6,743 of 7,307 users with one-hot loss and 7,306 with pairwise loss. Across users the hull method took 4,644 transfers and one transfer, respectively. Neither workload needed a restart. A separate [five-node regression](../tests/integration/test_cli.py) reaches the 4,096-transfer cap and checks the projected retry against a direct projected run.
+
+### Compare production ranks at full precision
+
+The [C comparison](compare.c) fits both solvers through the public batch API with diagnostics on one calling thread. It checks feasibility and objective differences against the two gaps, allowing for roundoff in the direct residual sums. It checks that any projected retry agrees with the baseline and reports changed ranks and top-10 hit decisions before rounding. Use these runs for numerical checks and the paired CLI trials above for timing.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+{
+    for strategy in dictionary ppr hk; do
+        ./perdif_compare hull -strategy="$strategy" -max_walk=3
+        ./perdif_compare hull -strategy="$strategy" -max_walk=3 -bpr_fit
+    done
+    ./perdif_compare hull -strategy=dictionary -max_walk=10
+} > hull-comparison-m4.txt
+```
+
+[Full-precision results](results/hull-comparison-m4.txt) cover 7,307,000 scores per comparison. With one-hot loss and three steps, 15 Dictionary and 14 heat-kernel target ranks moved, each by one place. PageRank ranks and all three pairwise runs matched. No target crossed the top-ten cutoff. At ten steps the Dictionary one-hot run changed 37 ranks and NDCG@10 fell from 0.3355365 to 0.3354780. The results describe this split and build. See [the report](../output/pdf/perdif-optimizations.pdf#page=13) for the acceptance checks and the two solver layouts.
+
 ## Experimental solvers
 
-[Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. The library and `perdif_learn` retain their projected-gradient solver.
+[Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).
 
 | Method | How it fits a user |
 | --- | --- |
 | `baseline` | Phase III projected gradient with automatic projection, a uniform start, a coordinate-change tolerance of `1e-6` and a 10,000-step limit. |
 | `gap` | Also allow a stop every 16 completed projections if the [simplex gap](../docs/method.md#7-verify-projections-and-check-optimality) is at most `--gap-tol` (default `1e-8`). Existing stopping rules still apply. |
 | [`active`](solvers/active.c) | Start at the best profile, add the most violating profile and solve on the resulting face. Drop blocking coordinates. Limit the search to four times the profile count in face solves. |
-| [`hull`](solvers/hull.c) | Start at the best profile and transfer mass between profiles by pairwise Frank–Wolfe steps in walk space. Skip the profile Gram and allow at most 4,096 transfers. |
+| [`hull`](../src/optimization/hull.c) | Start at the best profile and transfer mass between profiles by pairwise Frank–Wolfe steps in walk space. Skip the profile Gram and allow at most 4,096 transfers. |
 
 The two vertex methods allow exact zeros. Both target a gap of `5e-13` in unaveraged squared loss. The driver recomputes the gap from the returned walk weights and requires at most `1e-12` for these methods. It checks nonnegative coefficients and unit mass to `1e-12`. A failed solve or check restarts from the baseline, with the retry included in the time. An all-zero design keeps the uniform mixture. The gap-only method checks the requested bound on **early stops**. Other returns can have a larger gap.
 
@@ -149,7 +193,7 @@ The [one-hot](results/solvers-m4.json) and [pairwise](results/solvers-pairwise-m
 
 Both new solvers accepted the best single profile for 6,743 users with one-hot loss and 7,306 with pairwise loss. Neither needed a fallback. With one-hot loss the largest score difference was `9.34e-5`, and every changed rank moved by one. No top-10 hit decision changed. With [ten steps](results/solvers-k10-m4.json) the two solvers each changed 37 ranks and NDCG@10 fell from 0.3355365 to 0.3354780 despite lower training loss.
 
-The extra gap test saved 1.29% of projections at `1e-8` on three-step one-hot fits. A [tighter threshold](results/solvers-tight-m4.json) preserved every rank. A [looser threshold](results/solvers-loose-m4.json) moved 51 ranks and changed one top-10 hit. These are observations on one split. Keep the production solver for reproducing earlier results.
+The extra gap test saved 1.29% of projections at `1e-8` on three-step one-hot fits. A [tighter threshold](results/solvers-tight-m4.json) preserved every rank. A [looser threshold](results/solvers-loose-m4.json) moved 51 ranks and changed one top-10 hit. These are observations on one split. Use projected gradient to reproduce earlier results.
 
 ## Recorded Yahoo results for Phases I and II
 

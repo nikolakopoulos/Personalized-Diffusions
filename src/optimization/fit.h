@@ -27,4 +27,9 @@ perdif_status pd_fit_run(pd_fit_workspace *w, const double *walks, double *theta
 perdif_status pd_fit_run_ex(pd_fit_workspace *w, const double *walks, double *theta,
                              perdif_projection mode, perdif_diagnostics *diagnostics);
 
+// Dictionary only. A failed certificate restarts the normal projected path.
+perdif_status pd_fit_run_hull(pd_fit_workspace *w, const double *walks, double *theta,
+                               perdif_projection mode, perdif_diagnostics *diagnostics,
+                               perdif_solver_info *info);
+
 #endif

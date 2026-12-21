@@ -111,3 +111,17 @@ The [solver experiment](../benchmark/README.md#experimental-solvers) keeps the s
 - **Convex hull** works directly with the walk weights $\theta$ in the convex hull of the columns of $B$. It transfers mass between two profiles using an exact line search for the quadratic. The solver forms $G=X^\top X$ and evaluates $B^\top(2G\theta+b)$ without forming $Q$.
 
 The two vertex methods allow exact zero coefficients. Their feasibility and gap checks use the original simplex. Numerically unresolved problems restart from the uniform projected-gradient initialization. A small gap bounds possible **training** improvement. Comparing full-precision test scores and ranks remains essential because the testing history differs and scores can be nearly tied. See pages 10–12 of the [technical report](../output/pdf/perdif-optimizations.pdf) for the derivations and Yahoo results.
+
+## 9. Fit the hull in production
+
+For `dictionary`, `ppr` and `hk`, [the opt-in solver](library.md#choose-a-solver) starts at the best profile under the selected loss. Let $g$ be the gradient with respect to the profile weights. Choose an occupied profile $i$ with the largest gradient and a profile $j$ with the smallest gradient. Break ties by the first index. For $v=B_j-B_i$, a transfer of $\alpha$ from $i$ to $j$ changes the loss by
+
+$$
+-\alpha(g_i-g_j)+\alpha^2v^\top Gv,\qquad 0\le\alpha\le x_i.
+$$
+
+With positive curvature the exact step is $\min(x_i,(g_i-g_j)/(2v^\top Gv))$. A flat descent direction transfers all donor mass. This pairwise Frank–Wolfe step can put a coefficient exactly at zero. An all-zero design keeps the uniform profile mixture.
+
+The library [chooses the layout](../src/optimization/fit.c) using the same rule as projected gradient. When $s<\min(r,d)$ the [transfer kernel](../src/optimization/hull.c) uses the walk Gram $G$ and the profiles $B$. Otherwise it uses the explicit design $Z=XB$, $Q=Z^\top Z$, and identity vertices in profile coordinates. The curvature is then $(e_j-e_i)^\top Q(e_j-e_i)=v^\top Gv$. This keeps the dense solve at most 30-dimensional even for long walks.
+
+The internal target is an absolute gap of $5\times10^{-13}$. The library recomputes $\theta=Bx$, checks nonnegativity and unit mass to $10^{-12}$, and tests the gap again at $10^{-12}$. The reduced check uses $B^\top(2G\theta+b)$. The explicit check uses $2Z^\top(X\theta-y)$ from the returned walk weights. A failed check, nonfinite arithmetic, stalled transfer or unresolved gap after 4,096 transfers discards that attempt and restarts projected gradient from uniform weights. The [diagnostics](../DATA.md#fit-diagnostics) identify the returned solver and the work done before a retry.

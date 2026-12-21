@@ -1,6 +1,6 @@
 // Pairwise Frank-Wolfe on the convex hull of the columns of B.
 // The walk-space Gram H is symmetric positive semidefinite.
-#include "solvers.h"
+#include "optimization/hull.h"
 
 #include <math.h>
 #include <string.h>
@@ -11,14 +11,19 @@ enum { MAX_DIM = 30, MAX_TRANSFERS = 4096 };
 // innermost loops scan contiguous profiles, with no profile Gram matrix.
 static int best_vertex(const double *H, const double *b, const double *B, int s, int n) {
     double cost[MAX_DIM] = {0}, row[MAX_DIM];
-    for (int i = 0; i < s; ++i) {
-        for (int j = 0; j < n; ++j)
-            row[j] = b[i];
-        for (int k = 0; k < s; ++k)
+    if (!B) {
+        for (int i = 0; i < n; ++i)
+            cost[i] = H[i * n + i] + b[i];
+    } else {
+        for (int i = 0; i < s; ++i) {
             for (int j = 0; j < n; ++j)
-                row[j] += H[i * s + k] * B[k * n + j];
-        for (int j = 0; j < n; ++j)
-            cost[j] += row[j] * B[i * n + j];
+                row[j] = b[i];
+            for (int k = 0; k < s; ++k)
+                for (int j = 0; j < n; ++j)
+                    row[j] += H[i * s + k] * B[k * n + j];
+            for (int j = 0; j < n; ++j)
+                cost[j] += row[j] * B[i * n + j];
+        }
     }
     int best = 0;
     for (int j = 0; j < n; ++j) {
@@ -42,11 +47,13 @@ static double quadratic(const double *H, const double *d, int s) {
 }
 
 bool pd_hull(const double *H, const double *b, const double *B, int s, int n, double tol,
-             double *x, size_t *iterations) {
+             double *x, size_t *iterations, double *last_change) {
     if (!iterations)
         return false;
     *iterations = 0;
-    if (!H || !b || !B || !x || s < 1 || s > MAX_DIM || n < 1 || n > MAX_DIM ||
+    if (last_change)
+        *last_change = 0.0;
+    if (!H || !b || (!B && s != n) || !x || s < 1 || s > MAX_DIM || n < 1 || n > MAX_DIM ||
         !isfinite(tol) || tol < 0)
         return false;
 
@@ -60,16 +67,24 @@ bool pd_hull(const double *H, const double *b, const double *B, int s, int n, do
         // Reconstruct theta from the current support so the final certificate
         // describes the returned mixture even after many transfers.
         double theta[MAX_DIM] = {0}, g[MAX_DIM] = {0};
-        for (int j = 0; j < n; ++j)
-            if (x[j] > 0)
-                for (int i = 0; i < s; ++i)
-                    theta[i] += x[j] * B[i * n + j];
+        if (B) {
+            for (int j = 0; j < n; ++j)
+                if (x[j] > 0)
+                    for (int i = 0; i < s; ++i)
+                        theta[i] += x[j] * B[i * n + j];
+        } else {
+            memcpy(theta, x, (size_t)n * sizeof(*x));
+        }
         for (int i = 0; i < s; ++i) {
             double grad = b[i];
             for (int k = 0; k < s; ++k)
                 grad += 2.0 * H[i * s + k] * theta[k];
-            for (int j = 0; j < n; ++j)
-                g[j] += grad * B[i * n + j];
+            if (B) {
+                for (int j = 0; j < n; ++j)
+                    g[j] += grad * B[i * n + j];
+            } else {
+                g[i] = grad;
+            }
         }
 
         // Strict comparisons resolve ties by the first profile index.
@@ -98,7 +113,7 @@ bool pd_hull(const double *H, const double *b, const double *B, int s, int n, do
         // A flat direction with positive descent drops the entire donor.
         double d[MAX_DIM];
         for (int i = 0; i < s; ++i)
-            d[i] = B[i * n + to] - B[i * n + from];
+            d[i] = B ? B[i * n + to] - B[i * n + from] : (i == to) - (i == from);
         double descent = g[from] - g[to], curvature = quadratic(H, d, s);
         if (!isfinite(curvature) || !(descent > 0.0))
             return false;
@@ -107,6 +122,8 @@ bool pd_hull(const double *H, const double *b, const double *B, int s, int n, do
             return false;
         x[from] -= alpha;
         x[to] += alpha;
+        if (last_change)
+            *last_change = alpha;
         ++*iterations;
     }
 }
