@@ -359,6 +359,58 @@ done
 
 The [six full-precision comparisons](results/tiles-checks-m4.txt) used the same grouped queries on both sides with one calling thread. All weights, continuations and 43,842 target ranks matched fresh scoring. The maximum absolute difference across 43,842,000 scores was about `1.04e-17`. The comparator includes tile creation in `reuse_s` and excludes planning, input and output. Use the Python experiment to measure end-to-end performance.
 
+## Sparse propagation kernels
+
+[Phase VIII](../output/pdf/perdif-optimizations.pdf#page=24) changes the [graph layout](../docs/library.md#choose-a-traversal) and [sparse update loops](../src/diffusion/propagate.c). To compare against [Phase VII](https://github.com/nikolakopoulos/Personalized-Diffusions/commit/f864711f8020529cd3a4d24079576bbc462e57bb), build both revisions with the same compiler and flags. The commands below use a temporary copy of the old sources. Only its benchmark entry point is replaced, so the identical step driver runs against each revision's private headers and library.
+
+```sh
+set -e
+base=$(mktemp -d)
+git archive f864711f8020529cd3a4d24079576bbc462e57bb -- \
+  Makefile include src cli benchmark/benchmark.c | tar -xf - -C "$base"
+cp benchmark/propagation.c "$base/benchmark/benchmark.c"
+make -C "$base" -j2 all obj/benchmark_run
+make -j2 all obj/propagation
+python3 benchmark/propagation.py "$base/obj/benchmark_run" obj/propagation \
+  --reps 6 --csv propagation.csv
+for reps in 6 20; do
+  python3 benchmark/kernels.py --baseline-bin-dir "$base" --tiles 8 \
+    --threads 1 4 10 --reps "$reps" --json "kernels-$reps.json"
+done
+```
+
+Run from the repository root with the Phase VII commit available locally. The temporary directory can be discarded afterwards. For a single build, `./obj/propagation 4096 16 500` takes nodes, degree and steps per launch. With CMake, enable `PERDIF_BUILD_BENCHMARKS` and use `perdif_propagation`. For a check of two learner builds without timing, use `kernels.py` with `--reps 0`.
+
+### Isolated step
+
+[The C driver](propagation.c) generates a deterministic weighted graph (seed 2019), with two explicit self-loops at node zero, one isolated final node and 16 edges per other row in the study. Each launch checks all eight lanes against an independent scalar scatter on the original CSR before and after timing. Only propagation is timed. The input stays fixed for all steps so a sparse frontier cannot become dense.
+
+[The paired driver](propagation.py) alternates launch order for six pairs per graph. The table shows medians of per-launch mean step times in **microseconds**, Phase VII / VIII. Each row uses the same graph and input in both builds. Sparse inputs activate every sixteenth source. Dense inputs activate every source. All [144 recorded measurements](results/propagation-m4.csv) had zero maximum absolute error.
+
+| Nodes | Steps per case | Sparse push | Dense push | Sparse pull | Dense pull |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 500 | 34.64 / 31.84 | 183.80 / 181.21 | 120.99 / 114.42 | 125.72 / 115.20 |
+| 65,536 | 25 | 735.62 / 573.74 | 3,580.68 / 3,291.90 | 2,715.22 / 2,271.72 | 2,629.54 / 2,294.94 |
+| 131,072 | 12 | 2,146.79 / 1,773.67 | 7,797.37 / 7,682.62 | 6,485.96 / 5,699.46 | 6,484.29 / 5,665.71 |
+
+The first two graphs use 16-bit endpoints and the largest uses 32 bits. On the 65,536-node graph, sparse push took 22.0% less time and dense pull took 12.7% less. Dense push gains were smaller. The table measures all kernel changes together. Array sizes give a storage bound, while cache misses and bandwidth depend on the machine.
+
+### Yahoo learner
+
+[The two-build driver](kernels.py) fixes Dictionary, one-hot loss, the hull solver, three steps, automatic traversal, eight-item tiles, four input threads and one BLAS thread. The first baseline launch primes all five input caches. Both executables then use those entries. At each worker count, untimed profiles check identical tile and reuse counts, saved scores and target ranks. Timed launches alternate which build goes first and disable profiling and prediction output. Every launch checks the printed parameters and metrics. The JSON files include binary and input hashes, cache checksums, phase profiles, medians and individual samples.
+
+Both the synthetic and Yahoo runs used the same 10-core Apple M4, 16 GiB, macOS 27.2.1, Apple Clang 21.0.0, default Make flags (`-O3 -std=c11`) and Accelerate. Rebuild both binaries for a comparison on your machine. Compare medians within a study. The earlier Phase VII table was measured in a separate session.
+
+In the [first six pairs](results/kernels-m4.json) per worker count, median wall time fell 7.2% at one worker and 12.3% at ten. It **rose 8.6% at four**, with individual launches spanning 284–708 ms across the two builds. To check the variability, the [longer run](results/kernels-repeat-m4.json) used 20 new pairs at each count. The two studies remain separate. Entries below show median **compute / wall milliseconds** from the longer run. Savings use unrounded medians. The last column counts pairs where the Phase VIII process finished sooner.
+
+| Workers | Phase VII | Phase VIII | Compute saved | Wall saved | Faster wall time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 709.6 / 793.4 | 661.8 / 741.8 | 6.7% | 6.5% | 20/20 |
+| 4 | 228.7 / 314.4 | 210.2 / 293.2 | 8.1% | 6.7% | 17/20 |
+| 10 | 167.2 / 252.2 | 141.5 / 232.3 | 15.4% | 7.9% | 18/20 |
+
+All 7,307,000 saved scores and 7,307 target ranks matched at each worker count. The executable comparisons use the CLI's ten decimal places. The isolated step checks use unrounded doubles. Yahoo's 114,886 edges and 3,312 nodes need 2.27 MiB for both orientations plus the diagonal, down from 3.58 MiB. This counts the arrays owned by the model, excluding metadata and workspaces.
+
 ## Experimental solvers
 
 [Phase IV](../output/pdf/perdif-optimizations.pdf#page=10) compares four ways to fit mixtures of the **same** diffusion profiles. The [research program](solvers/main.c) is built separately and is never installed. Projected gradient remains the default in the learner. Version 1.3 also offers the hull method through the [production interface](../docs/library.md#choose-a-solver).

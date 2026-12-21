@@ -8,6 +8,7 @@
 #include <math.h>
 #include <perdif/perdif.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define OK(call) assert((call) == PERDIF_OK)
@@ -279,6 +280,47 @@ static void test_traversal(void) {
     perdif_model_free(m);
     perdif_model_free(legacy);
     perdif_workspace_free(w);
+}
+
+static void check_both_directions(const perdif_model *m, size_t a, size_t b, double mass) {
+    const perdif_query q[] = {{ITEMS(a), ITEMS(b)}, {ITEMS(b), ITEMS(a)}};
+    perdif_workspace *w;
+    OK(perdif_workspace_create(&w, perdif_model_size(m), 1));
+    double batch[4], scalar[2];
+    OK(perdif_walks_batch(m, w, q, 2, batch));
+    for (size_t i = 0; i < 2; ++i) {
+        OK(perdif_walks(m, q[i].history, q[i].candidates, 1, scalar));
+        near(scalar[1], mass);
+        near(batch[2 * i + 1], mass);
+    }
+    perdif_workspace_free(w);
+}
+
+static void test_edge_ids(size_t last) {
+    // A two-cycle between the last two items, straddling the 16-bit limit
+    // either in the item graph itself or after prepending a user.
+    const size_t n = last + 1;
+    uint64_t *offsets = calloc(n + 1, sizeof(*offsets));
+    assert(offsets);
+    offsets[last] = 1;
+    offsets[n] = 2;
+    const uint64_t ids[] = {last, last - 1};
+    const double weights[] = {1, 1};
+    for (int mode = PERDIF_TRAVERSAL_PUSH; mode <= PERDIF_TRAVERSAL_PULL; ++mode) {
+        perdif_model *m;
+        OK(perdif_model_create_ex(&m, n, 2, offsets, ids, weights, mode));
+        check_both_directions(m, last - 1, last, 1);
+        if (mode == PERDIF_TRAVERSAL_PUSH) {
+            perdif_model *joint;
+            const perdif_items user = ITEMS(last);
+            OK(perdif_model_bipartite(&joint, m, 1, &user, 0.5));
+            check_both_directions(joint, last, last + 1, 0.5);
+            check_both_directions(joint, 0, last + 1, 0.5);
+            perdif_model_free(joint);
+        }
+        perdif_model_free(m);
+    }
+    free(offsets);
 }
 
 static void test_hull_fit(size_t k) {
@@ -749,6 +791,8 @@ int main(void) {
     test_batch_scoring(31);
     test_batch_fit();
     test_traversal();
+    test_edge_ids(UINT16_MAX);
+    test_edge_ids(UINT16_MAX + 1u);
     test_hull_fit(1);
     test_hull_fit(31);
     test_fit_score(0);

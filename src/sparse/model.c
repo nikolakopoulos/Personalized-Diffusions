@@ -33,10 +33,11 @@ static perdif_model *allocate_model(size_t n, size_t nnz) {
     if (!m)
         return NULL;
     m->n = n;
+    m->id_bytes = pd_id_bytes(n);
     m->offsets = calloc(n + 1, sizeof(*m->offsets));
     m->stay = calloc(n, sizeof(*m->stay));
     if (nnz) {
-        m->columns = calloc(nnz, sizeof(*m->columns));
+        m->columns = calloc(nnz, m->id_bytes);
         m->weights = calloc(nnz, sizeof(*m->weights));
     }
     if (!m->offsets || !m->stay || (nnz && (!m->columns || !m->weights))) {
@@ -55,18 +56,18 @@ static int build_incoming(perdif_model *m, perdif_traversal policy) {
     if (!in)
         return 0;
     in->offsets = calloc(m->n + 1, sizeof(*in->offsets));
-    in->sources = malloc(nnz * sizeof(*in->sources));
+    in->sources = malloc(nnz * m->id_bytes);
     in->weights = malloc(nnz * sizeof(*in->weights));
     if (!in->offsets || !in->sources || !in->weights)
         return 0;
     for (size_t j = 0; j < nnz; ++j)
-        ++in->offsets[m->columns[j] + 1];
+        ++in->offsets[pd_id(m->columns, j, m->id_bytes) + 1];
     for (size_t i = 1; i <= m->n; ++i)
         in->offsets[i] += in->offsets[i - 1];
     for (size_t i = 0; i < m->n; ++i) {
         for (size_t j = m->offsets[i]; j < m->offsets[i + 1]; ++j) {
-            size_t pos = in->offsets[m->columns[j]]++;
-            in->sources[pos] = i;
+            size_t pos = in->offsets[pd_id(m->columns, j, m->id_bytes)]++;
+            pd_store_id(in->sources, pos, m->id_bytes, i);
             in->weights[pos] = m->weights[j];
         }
     }
@@ -135,7 +136,7 @@ perdif_status perdif_model_create_ex(perdif_model **out, size_t n, size_t nnz,
         max_sum = 1; // Empty model: no moves, only self-loops.
     memcpy(m->offsets, offsets, (n + 1) * sizeof(*offsets));
     for (size_t j = 0; j < nnz; ++j) {
-        m->columns[j] = columns[j];
+        pd_store_id(m->columns, j, m->id_bytes, columns[j]);
         m->weights[j] = weights[j] / max_sum;
     }
     for (size_t i = 0; i < n; ++i)
@@ -200,7 +201,8 @@ perdif_status perdif_model_bipartite(perdif_model **out, const perdif_model *ite
         cursor[i] = m->offsets[users + i];
         size_t dest = cursor[i] + degree[i];
         for (size_t j = items->offsets[i]; j < items->offsets[i + 1]; ++j) {
-            m->columns[dest] = users + items->columns[j];
+            size_t id = pd_id(items->columns, j, items->id_bytes);
+            pd_store_id(m->columns, dest, m->id_bytes, users + id);
             m->weights[dest++] = (1.0 - alpha) * items->weights[j];
         }
         m->offsets[users + i + 1] = dest;
@@ -210,9 +212,9 @@ perdif_status perdif_model_bipartite(perdif_model **out, const perdif_model *ite
         perdif_items h = histories[u];
         for (size_t j = 0; j < h.count; ++j) {
             size_t i = h.ids[j], a = m->offsets[u] + j, b = cursor[i]++;
-            m->columns[a] = users + i;
+            pd_store_id(m->columns, a, m->id_bytes, users + i);
             m->weights[a] = alpha / h.count;
-            m->columns[b] = u;
+            pd_store_id(m->columns, b, m->id_bytes, u);
             m->weights[b] = alpha / degree[i];
         }
     }
@@ -223,17 +225,4 @@ done:
     free(degree);
     free(cursor);
     return status;
-}
-
-// Scatter x across outgoing edges. This computes P' x without transposing P.
-void pd_advance(const perdif_model *m, const double *x, double *y) {
-    memset(y, 0, m->n * sizeof(*y));
-    for (size_t i = 0; i < m->n; ++i) {
-        if (!x[i])
-            continue;
-        for (size_t j = m->offsets[i]; j < m->offsets[i + 1]; ++j)
-            y[m->columns[j]] += x[i] * m->weights[j];
-    }
-    for (size_t i = 0; i < m->n; ++i)
-        y[i] += x[i] * m->stay[i];
 }

@@ -63,68 +63,6 @@ static perdif_status prepare_fit(perdif_workspace *w, size_t r, perdif_strategy 
     return PERDIF_OK;
 }
 
-static int active_row(const double *row) {
-    int active = 0;
-    for (size_t l = 0; l < WIDTH; ++l)
-        active |= row[l] != 0;
-    return active;
-}
-
-// Sparse frontiers benefit from skipping whole rows. For dense frontiers
-// gather each destination once, keeping its eight partial sums local.
-static int use_pull(const pd_incoming *in, const double *x) {
-    if (!in)
-        return 0;
-    size_t active = 0;
-    for (size_t s = 0; s < in->samples; ++s)
-        active += active_row(x + WIDTH * in->source[s]);
-    return 4 * active >= 3 * in->samples; // Forced pull has zero samples.
-}
-
-static void pull(const perdif_model *m, const double *restrict x, double *restrict y) {
-    const pd_incoming *in = m->incoming;
-    for (size_t i = 0; i < m->n; ++i) {
-        double sum[WIDTH] = {0};
-        for (size_t j = in->offsets[i]; j < in->offsets[i + 1]; ++j) {
-            const double *row = x + WIDTH * in->sources[j];
-            double weight = in->weights[j];
-            for (size_t l = 0; l < WIDTH; ++l)
-                sum[l] += row[l] * weight;
-        }
-        for (size_t l = 0; l < WIDTH; ++l)
-            y[WIDTH * i + l] = sum[l] + x[WIDTH * i + l] * m->stay[i];
-    }
-}
-
-// All lanes see the original source and edge order, including duplicate
-// edges. Apply the diagonal last, just as in the scalar propagation.
-static void push(const perdif_model *m, const double *restrict x, double *restrict y) {
-    memset(y, 0, WIDTH * m->n * sizeof(*y));
-    for (size_t i = 0; i < m->n; ++i) {
-        const double *row = x + WIDTH * i;
-        if (!active_row(row))
-            continue;
-        for (size_t j = m->offsets[i]; j < m->offsets[i + 1]; ++j) {
-            double *dest = y + WIDTH * m->columns[j];
-            const double weight = m->weights[j];
-            for (size_t l = 0; l < WIDTH; ++l)
-                dest[l] += row[l] * weight;
-        }
-    }
-    for (size_t i = 0; i < m->n; ++i)
-        for (size_t l = 0; l < WIDTH; ++l)
-            y[WIDTH * i + l] += x[WIDTH * i + l] * m->stay[i];
-}
-
-void pd_advance_block(const perdif_model *m, size_t width, const double *x, double *y) {
-    if (width == 1)
-        pd_advance(m, x, y);
-    else if (use_pull(m->incoming, x))
-        pull(m, x, y);
-    else
-        push(m, x, y);
-}
-
 typedef struct {
     const perdif_query *test;
     const perdif_walk_tile *tile;

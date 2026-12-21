@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, fitting, input caching, traversal and training walk reuse},
+ pdfsubject={Batched walks, fitting, input caching, walk reuse and sparse graph kernels},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -72,10 +72,9 @@ improved median wall time by \textbf{2.80$\times$ for Free},
 relative to scalar walks with text input. All 87,684 target ranks agreed.
 The optional hull solver later cut one-worker wall time from 4.24 to
 1.66 seconds on a three-step Dictionary fit. Fifteen of 7,307 ranks changed.
-With the solver fixed, we measured improvements from caching inputs,
-choosing traversal direction and reusing training walks. In the final study,
-sharing item walks across batches cut the number of corrections from
-2,792 to 953. All target ranks matched fresh scoring.
+Sharing item walks across batches cut the number of corrections from
+2,792 to 953. Compact node IDs then reduced Yahoo's edge storage by
+$37.5\%$. Both changes preserved all test target ranks.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -116,6 +115,8 @@ measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 \textbf{VI. Reuse training walks.} Pages 20--21 derive and measure a one-item update.
 
 \textbf{VII. Share item walks.} Pages 22--23 examine reuse across batches and its cost.
+
+\textbf{VIII. Compact the graph.} Pages 24--25 measure the kernels and the full learner.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -1027,8 +1028,8 @@ heuristic. Both directions propagate through every intermediate node.
 
 Pull and auto build a stable transpose in $O(n+E)$ time. Filling incoming
 lists in source and edge order preserves the sequence of additions at each
-destination, including parallel edges. For $n$ nodes the extra arrays take
-$8(n+1)+16E$ bytes, about 1.78\,MiB for Yahoo. All workers share the index.
+destination, including parallel edges. In Phase V the extra arrays took
+$8(n+1)+16E$ bytes, or 1.78\,MiB on Yahoo. Page~24 revisits this cost.
 Use \code{-traversal=pull} to force gathers in multi-query blocks. The original
 constructor, scalar queries and singleton tails still push.
 
@@ -1053,7 +1054,7 @@ constructor, scalar queries and singleton tails still push.
 walk trials. The first graph uses 128 queries, the others 64. Two steps on
 the larger graph save no appreciable walk time. Push avoids the extra build.}
 
-\where{\code{src/sparse/model.c}, \code{src/diffusion/batch.c} and \code{benchmark/benchmark.c}.}
+\where{\code{src/sparse/model.c}, \code{src/diffusion/propagate.c} and \code{benchmark/benchmark.c}.}
 \newpage
 \section{How far does the learner scale?}
 We ran all four configurations on the Apple M4 described on page~5. Each
@@ -1526,4 +1527,146 @@ CLI checks verified the restored order of the saved outputs.
 
 \where[Reproduction]{Run \code{python3 benchmark/reuse.py --tiles 8 --reps 6}.
 See \code{benchmark/README.md} for the other limits, raw results and precision checks.}
+\newpage
+\section{Smaller indices for the same walk}
+Each propagation step revisits the graph. Phase VII reduced the number of
+walks. Phase VIII reduces the storage per edge and changes how the processor
+loads and updates a row. The transition probabilities, traversal policy
+and batch size stay fixed.
+
+\subsection{VIII-A  /  Size each array by what it addresses}
+A row offset counts edges and may reach $E$. An endpoint identifies one
+of $n$ nodes and cannot exceed $n-1$. A graph with 65,536 nodes can
+therefore use a 16-bit ID even if it contains millions of edges. We keep
+64-bit offsets and choose $b\in\{2,4,8\}$ bytes per endpoint at construction.
+For a joint model the count includes both users and items.
+
+\blockstart
+\begin{tikzpicture}[x=.58cm,y=.70cm,font=\small\sffamily]
+\foreach \y/\label/\bytes in {3/{Phase VII}/8,2/{VIII \quad $n\leq 2^{16}$}/2,
+1/{VIII \quad $2^{16}<n\leq 2^{32}$}/4,0/{VIII \quad $n>2^{32}$}/8}{
+  \node[anchor=east,text=Ink] at (-.34,\y) {\label};
+  \draw[Teal,fill=Pale,line width=.55pt] (0,\y-.34) rectangle (\bytes,\y+.34);
+  \node[text=Teal] at (.5*\bytes,\y) {ID};
+  \draw[Slate,fill=Rule!22,line width=.55pt] (\bytes,\y-.34) rectangle (\bytes+8,\y+.34);
+  \node[text=Ink] at (\bytes+4,\y) {Weight};
+  \pgfmathtruncatemacro{\total}{\bytes+8}
+  \node[anchor=west,text=Slate] at (\total+.15,\y) {\total\,B};
+}
+\end{tikzpicture}
+\blockend
+\note{Figure 11.}{Bytes per edge in one direction. The diagram places
+the two arrays side by side for accounting. Each weight remains a double.}
+
+For one orientation the offsets, endpoints and weights occupy
+\[
+    M_b=8(n+1)+(8+b)E\quad\text{bytes}.
+\]
+A push model needs $M_b+8n$ bytes for these arrays and the diagonal.
+Pull and auto use $2M_b+8n$ on a nonempty graph. On Yahoo,
+$n=3{,}312$ and $E=114{,}886$. The incoming index falls from 1.78 to
+1.12\,MiB. Counting both orientations and the diagonal gives
+\textbf{3.58 to 2.27\,MiB}. This excludes fixed metadata, input files,
+worker buffers and tiles. Cache traffic depends on the workload.
+
+\subsection{VIII-B  /  Keep the eight lanes together}
+The step selects the endpoint width outside the edge loop. Each node's
+eight probabilities occupy 64 consecutive bytes. On the Apple M4,
+Clang already used four two-lane vector multiply-adds for each edge.
+In the final push correction it also combined entries from \emph{different}
+rows, which needed extra shuffles. Restricting vectorization to the
+adjacent lanes of one row removes those shuffles.
+
+Pull advances the output and diagonal input one row at a time. A two-edge
+unroll hint lets Clang load the next source early. Each lane still adds
+incoming terms in source order, counts duplicate edges and adds the
+diagonal last. Both hints are local to Clang. Other compilers see the same
+C11 arithmetic. Neither path needs relaxed floating-point rules.
+
+\subsection{Check the boundaries}
+A two-node cycle on the last two items of a 65,536-node graph tests the
+largest 16-bit ID. Adding one user shifts the item IDs by one and forces
+the new graph to use 32 bits. The tests check both directions of the cycle
+and the new user links. We also exercise the 64-bit kernels with a small
+fixture and test ID storage above $2^{32}$ separately.
+
+\where{\code{src/internal/model.h}, \code{src/sparse/model.c} and \code{src/diffusion/propagate.c}.
+The public CSR arrays and cache formats are unchanged.}
+\newpage
+\section{Do faster steps reduce wall time?}
+We built the merged Phase VII revision \code{f864711} and Phase VIII with
+Apple Clang 21, \code{-O3}, C11 and Accelerate on the same 10-core Apple M4.
+We measured both changes together, alternating which executable ran
+first in each pair.
+
+\subsection{VIII-C  /  Time a single propagation step}
+The synthetic graph has 16 weighted edges per source except for one
+isolated node. It includes duplicate self-loops. We hold the input fixed
+to keep the same sources active throughout each run. A sparse input
+activates every sixteenth row and a dense input activates all rows.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrr@{}}
+\toprule
+& & \multicolumn{3}{c}{\textbf{Sparse push} ($\mu$s)} &
+\multicolumn{3}{c}{\textbf{Dense pull} ($\mu$s)}\\
+\cmidrule(lr){3-5}\cmidrule(l){6-8}
+\textbf{Nodes} & \textbf{ID bits} & \textbf{VII} & \textbf{VIII} & \textbf{Saved} &
+\textbf{VII} & \textbf{VIII} & \textbf{Saved}\\
+\midrule
+4,096 & 16 & 34.6 & 31.8 & 8.1\% & 125.7 & 115.2 & 8.4\%\\
+65,536 & 16 & 735.6 & 573.7 & 22.0\% & 2,629.5 & 2,294.9 & 12.7\%\\
+131,072 & 32 & 2,146.8 & 1,773.7 & 17.4\% & 6,484.3 & 5,665.7 & 12.6\%\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 20.}{Median of six launch means per build. Each launch repeated
+the step 500, 25 or 12 times in increasing graph size order. The benchmark
+guide also reports dense push and sparse pull.}
+
+On 65,536 nodes, sparse push saved about 162\,$\mu$s per step. Dense push
+improved less, as it still reads and writes a destination row on every edge.
+Across all 12 cases, both builds matched an independent scalar traversal
+on every lane before and after timing. The maximum absolute error was zero.
+
+\subsection{VIII-D  /  Measure the complete Yahoo learner}
+We fixed Dictionary fitting, one-hot loss, the hull solver, $K=3$, automatic
+traversal and eight-item tiles. Both builds read a warm cache with four
+input threads and used one BLAS thread. In six pairs per worker count, median
+wall time fell by 7.2\% at one worker and 12.3\% at ten, but rose by
+8.6\% at four. Four-worker runs spanned 284--708\,ms, so we repeated
+the study with 20 new pairs per worker count.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{Compute (ms)}} &
+\multicolumn{3}{c}{\textbf{Wall (ms)}} & \textbf{Faster pairs}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-6}
+\textbf{Workers} & \textbf{VII} & \textbf{VIII} & \textbf{VII} & \textbf{VIII} &
+\textbf{Saved} & \textbf{for VIII}\\
+\midrule
+1 & 709.6 & 661.8 & 793.4 & 741.8 & 6.5\% & 20/20\\
+4 & 228.7 & 210.2 & 314.4 & 293.2 & 6.7\% & 17/20\\
+10 & 167.2 & 141.5 & 252.2 & 232.3 & 7.9\% & 18/20\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 21.}{Medians from the repeat only. Savings use unrounded medians.
+The last column counts lower wall times within pairs. Compare the two builds
+in this session independently of the earlier runs on page~23.}
+
+At ten workers, compute time fell by 15.4\%. The smaller change in wall
+time reflects the cost of input, output and process startup. At four
+workers the two studies disagree on the direction of the change.
+The longer run favored Phase VIII in 17 of 20 pairs.
+
+Untimed profiles matched all 7,307,000 saved scores at ten decimal
+places and all 7,307 target ranks at each worker count. Parameters,
+metrics and the count of 953 correction walks agreed.
+
+\where[Reproduction]{See the sparse propagation benchmarks in \code{benchmark/README.md}.
+The raw CSV and both Yahoo JSON files are in \code{benchmark/results/}.}
 \end{document}
