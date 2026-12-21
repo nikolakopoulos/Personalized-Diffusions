@@ -28,6 +28,20 @@ jobs:
             -DPERDIF_DISABLE_SIMD=${{ matrix.shared == 'OFF' && 'ON' || 'OFF' }} \
             -DPERDIF_TEST_YAHOO=${{ matrix.shared }} -DCMAKE_C_FLAGS="-Wall -Wextra -Wpedantic"
           cmake --build build --parallel 2
+      - name: Require native kernels on the SIMD builds
+        if: matrix.shared == 'ON'
+        run: |
+          case "$(uname -m)" in
+            arm64|aarch64) ./build/test_simd neon ;;
+            x86_64)
+              ./build/test_simd avx2
+              if grep -qw avx512f /proc/cpuinfo; then
+                ./build/test_simd avx512
+              else
+                echo "AVX-512F unavailable on this runner. See the software tests."
+              fi ;;
+            *) exit 1 ;;
+          esac
       - name: Test and check the synthetic workload
         run: |
           ctest --test-dir build --output-on-failure
@@ -54,3 +68,52 @@ jobs:
           make -j2 test CC=clang \
             CFLAGS="-O1 -g -Wall -Wextra -Wpedantic -fno-omit-frame-pointer -fsanitize=address,undefined" \
             LDFLAGS="-fsanitize=address,undefined"
+
+  coverage:
+    name: Coverage and thread safety
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure production C and enforce coverage floors
+        run: python3 tests/measure_coverage.py --baseline benchmark/results/coverage-m4.json
+      - name: Report coverage
+        if: always() && hashFiles('build-coverage/summary.md') != ''
+        run: cat build-coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('build-coverage/coverage.json') != ''
+        with:
+          name: production-coverage
+          path: build-coverage/
+      - name: Check shared tiles, cache access and scheduling with ThreadSanitizer
+        if: ${{ !cancelled() }}
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DPERDIF_BUILD_BENCHMARKS=ON \
+            -DCMAKE_C_FLAGS="-O1 -g -fsanitize=thread -fno-omit-frame-pointer"
+          cmake --build build-tsan --parallel 3
+          ctest --test-dir build-tsan -R '^(concurrency|cli|cache|reuse|dispatch|kernels)$' \
+            --output-on-failure --no-tests=error
+
+  sensitivity:
+    name: Mutation and emulated x86 tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+      - name: Detect deliberate single-edit faults
+        run: python3 tests/mutations.py
+      - uses: actions/checkout@v4
+        id: simde
+        if: ${{ !cancelled() }}
+        with:
+          repository: simd-everywhere/simde
+          ref: 71fd833d9666141edcd1d3c109a80e228303d8d7 # v0.8.2
+          path: build-simde
+          persist-credentials: false
+      - name: Exercise both x86 kernels in software
+        if: ${{ !cancelled() && steps.simde.outcome == 'success' }}
+        run: |
+          clang -std=c11 -O2 -Iinclude -Isrc -isystem build-simde -DPD_TEST_SIMDE \
+            tests/unit/simd_test.c -lm -o test_simde
+          ./test_simde

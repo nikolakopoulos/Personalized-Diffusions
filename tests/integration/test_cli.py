@@ -63,6 +63,30 @@ class PerDif(unittest.TestCase):
             self.assertEqual(rows.fieldnames, fields)
             return list(rows)
 
+    def test_help_and_legacy_options(self):
+        for program in ("learn", "mselect"):
+            help_text = self.command(program, "-help")
+            self.assertIn("perdif_" + program, help_text)
+            self.assertIn("-batch_width", help_text)
+            self.assertEqual("-solver" in help_text, program == "learn")
+        self.assertFalse(self.out.exists())
+        self.command("learn")
+        path = self.pred / "cycle.model.results"
+        expected = path.read_bytes()
+        path.unlink()
+        self.command("learn", "-target_metric=HR", "-itm_trsp")
+        self.assertEqual(path.read_bytes(), expected)
+
+    def test_escaped_metadata(self):
+        dataset = self.data.rename(self.root / "a\\b\tc\rd\nend")
+        self.command("learn", f"-input_dir={dataset}")
+        run = self.metadata(self.out / "learn.tsv")
+        self.assertEqual(run["test_file"], str(self.root) + r"/a\\b\tc\rd\nend/TestSet.csr")
+
+    def test_model_dimension_mismatch(self):
+        (self.data / "selected_item_models/short.model").write_text("2 1\n1 1\n")
+        self.command("learn", success=False)
+
     def test_known_walk_lengths_and_scores(self):
         text = self.command("learn", "-max_walk=3", "-save_vals", "-usr_threads=20")
         # Users 1 and 2 reach their target at the first step, user 3 at the second.

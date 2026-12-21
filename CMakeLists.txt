@@ -16,11 +16,12 @@ set(optimizer_sources src/optimization/fit.c src/optimization/projection.c src/o
 set(sparse_kernels src/diffusion/propagate.c src/diffusion/simd.c)
 if(PERDIF_DISABLE_SIMD)
   set_source_files_properties(src/optimization/projection.c tests/unit/projection.c
-    src/diffusion/simd.c tests/unit/simd.c PROPERTIES
+    src/diffusion/simd.c tests/unit/simd_test.c PROPERTIES
     COMPILE_DEFINITIONS PERDIF_DISABLE_SIMD)
 endif()
-add_library(perdif src/sparse/model.c ${sparse_kernels} src/diffusion/walk.c src/diffusion/batch.c
+set(library_sources src/sparse/model.c ${sparse_kernels} src/diffusion/walk.c src/diffusion/batch.c
     src/diffusion/tile.c ${optimizer_sources})
+add_library(perdif ${library_sources})
 add_library(PerDif::perdif ALIAS perdif)
 set_target_properties(perdif PROPERTIES
   VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
@@ -119,7 +120,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_partition PRIVATE PerDif::perdif m)
   add_test(NAME partition COMMAND test_partition)
 
-  add_executable(test_simd tests/unit/simd.c src/diffusion/simd.c)
+  add_executable(test_simd tests/unit/simd_test.c src/diffusion/simd.c)
   target_include_directories(test_simd PRIVATE include src)
   target_compile_features(test_simd PRIVATE c_std_11)
   target_link_libraries(test_simd PRIVATE m)
@@ -129,6 +130,15 @@ if(BUILD_TESTING)
   target_include_directories(test_indices PRIVATE include src)
   target_compile_features(test_indices PRIVATE c_std_11)
   add_test(NAME indices COMMAND test_indices)
+
+  foreach(suite IN ITEMS properties dispatch)
+    add_executable(test_${suite} tests/unit/${suite}.c)
+    target_compile_features(test_${suite} PRIVATE c_std_11)
+    target_link_libraries(test_${suite} PRIVATE PerDif::perdif m)
+  endforeach()
+  target_include_directories(test_dispatch PRIVATE src)
+  add_test(NAME dispatch_policy COMMAND test_dispatch)
+  add_test(NAME properties COMMAND test_properties)
 
   add_executable(test_api tests/unit/api.c)
   target_compile_features(test_api PRIVATE c_std_11)
@@ -143,8 +153,24 @@ if(BUILD_TESTING)
     add_test(NAME example COMMAND perdif_example)
   endif()
   if(PERDIF_BUILD_CLI)
+    add_executable(test_concurrency tests/unit/concurrency.c)
+    target_compile_features(test_concurrency PRIVATE c_std_11)
+    target_link_libraries(test_concurrency PRIVATE PerDif::perdif Threads::Threads m)
+    add_test(NAME concurrency COMMAND test_concurrency)
+    set_tests_properties(concurrency PROPERTIES TIMEOUT 60)
+
+    # Only the fault harness intercepts allocations, I/O and thread starts.
+    add_executable(test_faults tests/faults/runner.c cli/cache.c ${library_sources})
+    target_include_directories(test_faults PRIVATE include src cli)
+    target_compile_features(test_faults PRIVATE c_std_11)
+    target_compile_definitions(test_faults PRIVATE _POSIX_C_SOURCE=200809L
+      $<$<PLATFORM_ID:Darwin>:_DARWIN_C_SOURCE>)
+    target_compile_options(test_faults PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/tests/faults/inject.h)
+    target_link_libraries(test_faults PRIVATE PerDif::CBLAS Threads::Threads m)
+    add_test(NAME faults COMMAND test_faults)
+
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
-    set(integration_tests cli cache hull_benchmark systems reuse kernels)
+    set(integration_tests cli cache hull_benchmark systems reuse kernels verification)
     if(TARGET perdif_solvers)
       list(APPEND integration_tests solvers dispatch)
     endif()

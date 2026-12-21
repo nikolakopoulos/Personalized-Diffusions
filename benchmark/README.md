@@ -1,5 +1,7 @@
 # PerDif performance benchmark
 
+For test coverage, failure recovery and kernel validation, see the [Phase X study](#production-coverage-and-mutations).
+
 ## Yahoo end-to-end comparison
 
 See [projection benchmarks](#projection-benchmarks) for equivalent implementations and [production hull benchmarks](#production-hull-solver) to measure speed and rank changes. The [Python driver](yahoo.py) compares the scalar reference and optimized paths in the same executables. It needs Python 3.8 or later and the two commands. From the repository root, build and run
@@ -523,6 +525,29 @@ check_hardware -max_walk=10 -batch_width=8 -traversal=auto \
 ```
 
 The [comparison](compare.c) uses the same solver, traversal policy and reuse mode on both sides. Its reference is the portable eight-lane workspace in the current build. A difference above `1e-12` in any parameter or score, or any changed rank, fails the command. In [all eight checks](results/dispatch-checks-m4.txt) on this M4, every parameter and all 7,307,000 candidate scores agreed exactly with the reference, with zero changes among 7,307 target ranks per check. Other builds can round products differently.
+
+## Production coverage and mutations
+
+Phase X tests the optimized paths against dense walks, checks recovery from failures and verifies SIMD dispatch. The [verification guide](../tests/README.md) includes the commands for both revisions, the sanitizer runs, software x86 checks and the CI gates. For the numerical argument and coverage boundaries, see [pages 29–32 of the report](../output/pdf/perdif-optimizations.pdf#page=29).
+
+```sh
+make coverage
+python3 tests/mutations.py --json build-mutations.json
+```
+
+The measurements used a 10-core Apple M4 with 16 GiB, macOS 27.2.1, Apple Clang 21.0.0, CMake 3.31.10, Python 3.13.11 and Accelerate limited to one thread. Both runs used Clang source coverage with atomic counters on shared Release builds. Each ran the suite for its revision, including the Yahoo comparisons, a synthetic workload and two tests against a relocated installation.
+
+| Production C | [IX lines](results/coverage-ix-m4.json) | [X lines](results/coverage-m4.json) | IX branches | X branches |
+| --- | ---: | ---: | ---: | ---: |
+| Library | 1,535/1,620 (94.75%) | 1,590/1,620 (98.15%) | 1,144/1,310 (87.33%) | 1,219/1,310 (93.05%) |
+| Commands | 1,599/1,666 (95.98%) | 1,637/1,667 (98.20%) | 936/1,055 (88.72%) | 968/1,055 (91.75%) |
+| Combined | 3,134/3,286 (95.37%) | 3,227/3,287 (98.17%) | 2,080/2,365 (87.95%) | 2,187/2,365 (92.47%) |
+
+Use atomic counters for both revisions. With ordinary counters, concurrent increments can be lost and LLVM can infer different branch counts from identical inputs. The earlier exploratory measurements used ordinary counters.
+
+Two clean Phase X runs produced identical per-file counts. The new tests covered **107 additional branch outcomes**, including 34 in graph construction and 19 in the cache. Both versions exercised all 188 compiled functions. The denominator includes mapped headers and production sources used by private tests. The new fault harness adds one mapped line in `cli/cache.c`. Excluded files include the test drivers, examples and benchmarks. Each conditional outcome counts separately. These percentages describe a native arm64 build. Hardware-specific code compiled out of that build requires separate checks.
+
+The [mutation run](results/mutations-m4.json) detected 13 of 13 selected edits. It exercised sparse accumulation, self-transition mass, query weights, seeding, compact IDs, two dispatch thresholds, ties, cutoff rank, tile initialization, projection support, hull stopping and tie replay. Each record names the test and the assertion it had to trigger.
 
 ## Experimental solvers
 

@@ -23,7 +23,7 @@
 \definecolor{Rust}{HTML}{9E471F}
 \hypersetup{colorlinks=true,linkcolor=Teal,citecolor=Teal,urlcolor=Teal,
  pdftitle={Efficient fitting and scoring in PerDif},
- pdfsubject={Batched walks, fitting, caching, walk reuse, SIMD and graph layouts},
+ pdfsubject={Batched walks, fitting, caching, walk reuse, SIMD, graph layouts and verification},
  pdfkeywords={PerDif, recommendation, sparse matrices, diffusion, C11}}
 \pagestyle{fancy}
 \fancyhf{}
@@ -73,8 +73,8 @@ relative to scalar walks with text input. All 87,684 target ranks agreed.
 The optional hull solver later cut one-worker wall time from 4.24 to
 1.66 seconds on a three-step Dictionary fit. Fifteen of 7,307 ranks changed.
 Sharing item walks cut corrections from 2,792 to 953. Compact IDs saved
-$37.5\%$ of edge storage. We also measure how batch width, SIMD and
-graph layout affect a single run on graphs of up to $2^{20}$ nodes.
+$37.5\%$ of edge storage. We measure SIMD and graph layouts up to
+$2^{20}$ nodes and test the implementation against a dense reference.
 
 \subsection{End-to-end results for Phases I and II}
 \blockstart
@@ -114,9 +114,9 @@ measurements exclude the first cache build. See pages 5 and 6 for the protocol.}
 
 \textbf{VI--VII. Reuse walks.} Pages 20--23 cover one-item updates and sharing across batches.
 
-\textbf{VIII. Compact the graph.} Pages 24--25 measure the kernels and the full learner.
+\textbf{VIII--IX. Tune propagation.} Pages 24--28 compare compact IDs, SIMD and layouts.
 
-\textbf{IX. Tune propagation.} Pages 26--28 compare SIMD, adaptive batches and graph layouts.
+\textbf{X. Verify the implementation.} Pages 29--32 cover test coverage, recovery and mutations.
 
 \where[Reference]{A.\,N. Nikolakopoulos, D. Berberidis, G. Karypis and
 G.\,B. Giannakis, \href{https://doi.org/10.1145/3298689.3346985}{Personalized
@@ -1880,4 +1880,276 @@ score and rank against portable C on this build.
 
 \where[Reproduction]{See hardware-aware diffusion in \code{benchmark/README.md}
 for commands, raw files, independent kernel controls and full-precision checks.}
+\newpage
+\section{How much production code runs?}
+\subsection{X-A  /  Compare the two suites under the same conditions}
+The Phase IX tests reached every compiled function, yet left 285 branch
+outcomes unobserved. Adding failure cases and independent numerical checks
+reduced that count to \textbf{178}. The largest gain in the library came
+from graph construction, where the number of missed outcomes fell from 37
+to three. The cache still accounts for 30 of the 87 misses in the commands.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{Lines executed}} &
+  \multicolumn{2}{c}{\textbf{Branch outcomes observed}}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+\textbf{Scope} & \textbf{IX} & \textbf{X} & \textbf{IX} & \textbf{X}\\
+\midrule
+Library & 1,535/1,620 & 1,590/1,620 & 1,144/1,310 & 1,219/1,310\\
+Commands & 1,599/1,666 & 1,637/1,667 & 936/1,055 & 968/1,055\\
+\midrule
+Combined & 3,134/3,286 & 3,227/3,287 & 2,080/2,365 & 2,187/2,365\\
+\textbf{Coverage} & 95.37\% & \textbf{98.17\%} & 87.95\% & \textbf{92.47\%}\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 26.}{The library reached 103 of 103 functions and the commands
+85 of 85 in both runs. The private fault harness adds one mapped line in
+\code{cli/cache.c}. Both builds expose the same number of branch outcomes.}
+
+\subsection{Where did the new tests help?}
+\blockstart
+\begin{tikzpicture}[x=.063cm,y=.73cm,font=\small\sffamily]
+\foreach \x in {0,30,60,90,120,150}{
+  \draw[Rule!70,line width=.4pt] (\x,.5)--(\x,4.6);
+  \node[below,text=Slate] at (\x,.5) {\x};
+}
+\foreach \name/\y/\a/\b in {Library/4/166/91,Commands/3/119/87,Graph model/2/37/3,Cache/1/49/30}{
+  \node[anchor=east] at (-3,\y) {\name};
+  \draw[Rule,line width=1.6pt] (\b,\y) -- (\a,\y);
+  \fill[Slate] (\a,\y) circle (2.5pt);
+  \fill[Teal] (\b,\y) circle (2.5pt);
+  \node[right,text=Slate] at (\a,\y) {\a};
+  \node[above,text=Teal,fill=white,inner sep=1.7pt,font=\footnotesize\sffamily\bfseries]
+    at (\b,\y+.09) {\b};
+}
+\fill[Slate] (45,5.22) circle (2.5pt);
+\node[right,text=Slate] at (47,5.22) {Phase IX};
+\fill[Teal] (99,5.22) circle (2.5pt);
+\node[right,text=Teal] at (101,5.22) {Phase X};
+\end{tikzpicture}
+\blockend
+\note{Figure 13.}{Missed branch outcomes, where fewer is better. Graph model
+and cache are individual files within the two groups above them. LLVM counts
+both outcomes of each measured condition, including short-circuit tests.}
+
+\subsection{Protocol and regression checks}
+Both runs used a shared Release build on an Apple M4 with Apple Clang 21
+and one Accelerate thread. Atomic counters prevent lost updates when
+multiple workers execute a branch. We merged profiles from CTest including
+Yahoo, a synthetic run and two tests of a relocated installation.
+The counts cover \code{src/} and \code{cli/}, including production code in
+private tests. Inactive CPU-specific code falls outside this measurement.
+
+Each group must reach 95\% of lines, 90\% of branch outcomes and all
+functions. The reference check also rejects a drop of more than 0.50
+percentage points per metric before rounding. Compare like builds since
+compilers and scheduling can change the counts.
+
+\where[Reproduction]{Run \code{make coverage}. See \code{tests/README.md}
+for the baseline at \code{75b5c39}, raw counts, HTML reports and CI settings.}
+
+\newpage
+\section{An independent numerical check}
+\subsection{X-B  /  Reconstruct the walk from the input}
+Matching the scores of two optimized kernels can miss a shared error in
+normalization. The seeded test therefore builds a dense matrix directly
+from the input edges. It sums parallel weights into $A_{ij}$, including
+self-loops, and sets $d=\max_i\sum_j A_{ij}$. For $d>0$ it computes
+\[
+ P_{ij}=\frac{A_{ij}}{d}\quad(i\ne j),\qquad
+ P_{ii}=1-\sum_{j\ne i}P_{ij}.
+\]
+If $d=0$, it uses the identity. Explicit loops contribute to $d$ and
+the diagonal receives all mass left after the off-diagonal transfers.
+An isolated item keeps its starting mass.
+
+Starting from a uniform row $p_0$ on the user's history, the reference
+forms $p_{t+1}=p_tP$ with dense loops and accumulates the score
+$s_j=\sum_{t=0}^{K}\theta_t p_t(j)$. The public API must preserve
+nonnegativity and unit mass at each step. We compare every probability,
+every catalog score and all five requested scores in their original order,
+including a repeated candidate. The absolute tolerance is $10^{-12}$.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llr@{}}
+\toprule
+\textbf{Unit} & \textbf{Construction} & \textbf{Count}\\
+\midrule
+Graphs & Seeds 2019--2050, 5--15 nodes, $K=0,\ldots,7$ & 32\\
+Graph and policy pairs & Three traversals and five width settings & 480\\
+User queries & 17--32 histories per graph across the 15 settings & 11,760\\
+Dictionary problems & 28 graphs with $K>0$, eight users, two losses & 448\\
+Fits & Projected gradient and hull solver for each problem & 896\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 27.}{All checks passed. The traversal settings are push, pull and
+automatic. Widths are 1, 4, 8, 16 and automatic. A fixed integer generator
+produces the same input sequence across C libraries. The small graphs include
+empty rows, duplicate edges, sinks and zero-weight graphs.}
+
+\subsection{Compare feasible solutions by their loss}
+For each fit we check nonnegative weights summing to one and recompute the
+objective from the dense scores. With target $j_0$, negatives $j_1,\ldots,j_4$
+and $r=1-s_{j_0}$, the two objectives are
+\[
+ f_{\rm one}=r^2+\sum_{i=1}^{4}s_{j_i}^2,\qquad
+ f_{\rm pair}=r^2+\sum_{i=1}^{4}(r+s_{j_i})^2 .
+\]
+Write $f_P,f_H$ for the two fitted losses on the same problem, and $g_P,g_H$
+for their reported dual gaps. Each feasible loss satisfies
+$f_\star\le f\le f_\star+g$. Eliminating the unknown optimum gives
+\[
+ \boxed{\ -g_H-\varepsilon\ \le\ f_P-f_H\ \le\ g_P+\varepsilon\ },
+ \qquad \varepsilon=10^{-12}.
+\]
+This check allows different coefficients for equivalent profiles. It can
+expose a gap that is too small to explain a better feasible solution.
+A loose bound can still pass, so we also check the stopping tolerance
+whenever the solver reports convergence by the gap.
+
+\where[Reproduction]{Run \code{make obj/properties\_test} and
+\code{./obj/properties\_test}. Failures identify the seed, policy, user and expression.}
+
+\newpage
+\section{Failure recovery and concurrency}
+\subsection{X-C  /  Can a caller continue after an error?}
+A failed resize can leave the previous workspace unusable even when the
+function returns the right error code. We test recovery by repeating only
+the operation that failed. The caller retains the same model, workspace
+and tile whenever those objects already exist.
+
+A private build intercepts allocations while creating a six-item cycle,
+a bipartite model, a workspace and a tile. It fits a Dictionary with
+pairwise loss, then fits and scores two and four candidates on the same
+workspace. This grows both buffers and switches from the explicit design
+to the reduced Gram calculation.
+
+\blockstart
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small\sffamily,
+ stage/.style={draw=Rule,rounded corners=2pt,align=center,minimum height=1.04cm,
+               text width=2.83cm,inner sep=3pt},
+ flow/.style={-{Stealth[length=4pt]},draw=Slate,line width=.6pt}]
+\node[stage] (control) at (0,0) {Control run\\41 allocations};
+\node[stage] (fail) at (3.77,0) {Fail allocation $i$\\Check ownership};
+\node[stage] (retry) at (7.54,0) {Retry the call\\Finish the fit};
+\node[stage,fill=Pale,draw=Teal] (verify) at (11.31,0) {Compare values\\Free all objects};
+\draw[flow] (control)--(fail);
+\draw[flow] (fail)--(retry);
+\draw[flow] (retry)--(verify);
+\draw[flow] (verify.south)--++(0,-.55) -| (fail.south);
+\node[below,text=Slate] at (7.54,-1.12) {Repeat for $i=1,\ldots,41$};
+\end{tikzpicture}
+\blockend
+\note{Figure 14.}{Each injected failure must yield the out-of-memory status.
+A failed constructor must clear the caller's handle. Each retry succeeded,
+all 15 weights and scores matched the control within $10^{-12}$, and no
+tracked allocations remained. The count depends on this execution path.}
+
+\subsection{Keep the last complete cache}
+The cache test starts with a valid entry, then tries to replace it with
+different candidates. This makes accidental publication visible even if
+both files would pass structural validation.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrl@{}}
+\toprule
+\textbf{Failure site} & \textbf{Trials} & \textbf{Required behavior}\\
+\midrule
+Open stream & 1 & Close the descriptor and remove the temporary file\\
+Write cache & 3 & Clean up and read the old candidates after each failure\\
+Read cache & 3 & Return a miss without publishing partial rows\\
+Start checksum worker & 1 & Validate serially and return the correct candidates\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 28.}{All eight checks passed. A separate round trip stored item
+ID $2^{32}$ in a two-item candidate row to exercise the 64-bit format.}
+
+\subsection{Share the immutable objects}
+Five workers start together with private workspaces of widths 1, 4, 8, 16
+and automatic. They share a tile and an eleven-item cycle with one additional
+isolated item. Each training query chooses a known walk length. The updated
+history splits mass evenly between two seeds. The target must score $1/2$.
+A second candidate either ties it, forcing a fresh walk, or scores zero.
+
+All $5\times24\times19=2{,}280$ queries returned the expected weights,
+scores and reuse decisions. ThreadSanitizer reported no races in 15 test
+groups or a separate Yahoo run with ten compute workers and four input
+threads. These checks exercise a finite set of interleavings.
+
+\where[Implementation]{See \code{tests/faults/} for recovery and
+\code{tests/unit/concurrency.c} for shared access.}
+
+\newpage
+\section{Which defects can the tests detect?}
+\subsection{X-D  /  Observe dispatch separately from arithmetic}
+Two kernels can give identical scores. To test selection, a private copy
+of the production selector records calls where control would pass to
+a native kernel. It can exercise the NEON policy on any CPU. A separate
+test examines real workspace settings and available backends.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+\textbf{Decision} & \textbf{Below the change} & \textbf{At the change}\\
+\midrule
+Automatic NEON eligibility & 4,095 nodes, portable & 4,096 nodes, eligible\\
+Eligible push, sampled rows & 16 of 64 active, NEON & 17 of 64 active, portable\\
+Direction, sampled edges & 47 of 64 active, push & 48 of 64 active, pull\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 29.}{The first two decisions concern an eight-lane push on
+a NEON host. The direction test varies sampled edges independently of the
+row threshold. The suite also checks adaptive tails from one to 16 users.}
+
+\subsection{Execute each kernel against scalar scatter}
+The SIMD test varies three ID widths, push and pull, and ten input patterns.
+Each lane acts alone once. Two more inputs activate all lanes or fill them
+with negative zero. Buffers start one double beyond a 64-byte boundary.
+The test checks both output guards and every value to within $10^{-15}$.
+
+All 60 native NEON cases passed on the M4. With SIMDe 0.8.2 and native
+intrinsics disabled, the same x86 kernel sources passed 60 AVX2 and
+60 AVX-512F cases. Native instruction selection,
+feature checks and timings require x86 hardware. CI requires native NEON
+and AVX2 on their respective platforms and AVX-512F on Linux runners
+that advertise support.
+
+\subsection{Change one expression at a time}
+The mutation study first builds and runs seven unmodified test programs.
+For each edit it forces a rebuild, runs the designated test and requires
+the expected assertion or dense comparison to fail. An unrelated crash,
+timeout or compiler failure invalidates the run.
+
+\blockstart
+\tablefont
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llr@{}}
+\toprule
+\textbf{Test area} & \textbf{Deliberate changes} & \textbf{Detected}\\
+\midrule
+Dense reference & Accumulation, diagonal, lane weights, seed mass & 4/4\\
+Index and dispatch & ID boundary and both sample thresholds & 3/3\\
+Scoring & Tied negatives, cutoff rank, tile step zero & 3/3\\
+Optimization & Stale projection support and premature hull exit & 2/2\\
+Concurrent reuse & Skip replay for tied scores & 1/1\\
+\midrule
+\textbf{Total} & & \textbf{13/13}\\
+\bottomrule
+\end{tabular*}
+\blockend
+\note{Table 30.}{These are selected, reproducible defects in the optimized
+paths. The fraction detected describes this set only. The machine-readable
+record includes each original expression, replacement and expected check.}
+
+\where[Reproduction]{Run \code{make mutations}. The commands in \code{tests/README.md}
+cover the native requirements, portable build and pinned SIMDe headers.}
 \end{document}
