@@ -57,8 +57,18 @@ static void test_graph(void) {
 static void test_joint_walk(void) {
     perdif_model *m = example_model(), *joint = NULL;
     const perdif_items users[] = {ITEMS(0, 1), ITEMS(1)};
+    INVALID(perdif_model_bipartite(NULL, m, 2, users, 0.2));
+    INVALID(perdif_model_bipartite(&joint, NULL, 2, users, 0.2));
+    INVALID(perdif_model_bipartite(&joint, m, 0, users, 0.2));
+    INVALID(perdif_model_bipartite(&joint, m, SIZE_MAX, users, 0.2));
+    INVALID(perdif_model_bipartite(&joint, m, 2, NULL, 0.2));
+    INVALID(perdif_model_bipartite(&joint, m, 2, users, 1.1));
     INVALID(perdif_model_bipartite(&joint, m, 2, users, NAN));
+    INVALID(perdif_model_bipartite(&joint, m, 1, (perdif_items[]){{NULL, 1}}, 0.2));
+    INVALID(perdif_model_bipartite(&joint, m, 1, (perdif_items[]){ITEMS(0, 1, 2, 3)}, 0.2));
+    INVALID(perdif_model_bipartite(&joint, m, 1, (perdif_items[]){ITEMS(3)}, 0.2));
     INVALID(perdif_model_bipartite(&joint, m, 1, (perdif_items[]){ITEMS(1, 1)}, 0.2));
+    assert(!joint);
     OK(perdif_model_bipartite(&joint, m, 2, users, 0.2));
     perdif_model_free(m);
     assert(perdif_model_size(joint) == 5);
@@ -771,6 +781,19 @@ static void test_batch_errors(void) {
     INVALID(perdif_walks_batch(m, w, q, SIZE_MAX, out));
     INVALID(perdif_walks_batch(m, w, NULL, 1, out));
     INVALID(perdif_score_batch(m, w, q, 1, NULL, out));
+    INVALID(perdif_score_batch(m, w, q, 1, theta, NULL));
+    const perdif_query oversized = {ITEMS(0), {NULL, SIZE_MAX}};
+    INVALID(perdif_score_batch(m, w, &oversized, 1, theta, out));
+    INVALID(perdif_walks_batch(m, w, &oversized, 1, out));
+    // Malformed rows in a partial block must be rejected before dereferencing IDs.
+    q[8].candidates = (perdif_items){NULL, 2};
+    INVALID(perdif_walks_batch(m, w, q, 9, out));
+    q[8] = q[0];
+    q[8].history = (perdif_items){NULL, 1};
+    INVALID(perdif_score_batch(m, w, q, 9, theta, out));
+    q[8].history = ITEMS(0, 1, 2, 0);
+    INVALID(perdif_walks_batch(m, w, q, 9, out));
+    q[8] = q[0];
     // Reject inconsistent widths even at the start of a new block.
     q[8].candidates = ITEMS(1, 2, 2);
     INVALID(perdif_walks_batch(m, w, q, 9, out));
@@ -797,6 +820,19 @@ static void test_batch_errors(void) {
 static void test_recoverable_errors(void) {
     perdif_model *m = NULL;
     const uint64_t offsets[] = {0, 1, 1};
+    const uint64_t columns[] = {0};
+    const double values[] = {1};
+    INVALID(perdif_model_create(NULL, 2, 1, offsets, columns, values));
+    INVALID(perdif_model_create(&m, 0, 0, offsets, NULL, NULL));
+    INVALID(perdif_model_create(&m, SIZE_MAX, 1, offsets, columns, values));
+    INVALID(perdif_model_create(&m, 2, SIZE_MAX, offsets, columns, values));
+    INVALID(perdif_model_create(&m, 2, 1, NULL, columns, values));
+    INVALID(perdif_model_create(&m, 2, 1, offsets, NULL, values));
+    INVALID(perdif_model_create(&m, 2, 1, offsets, columns, NULL));
+    INVALID(perdif_model_create(&m, 2, 1, (uint64_t[]){1, 1, 1}, columns, values));
+    INVALID(perdif_model_create(&m, 2, 1, (uint64_t[]){0, 0, 0}, columns, values));
+    INVALID(perdif_model_create(&m, 3, 1, (uint64_t[]){0, 1, 0, 1}, columns, values));
+    INVALID(perdif_model_create(&m, 2, 1, offsets, columns, (double[]){-1}));
     INVALID(perdif_model_create(&m, 2, 1, offsets, (uint64_t[]){2}, (double[]){1}));
     INVALID(perdif_model_create(&m, 2, 1, offsets, (uint64_t[]){0}, (double[]){NAN}));
     INVALID(perdif_model_create(&m, 2, 1, (uint64_t[]){0, 2, 1},
@@ -807,11 +843,17 @@ static void test_recoverable_errors(void) {
     perdif_model_free(NULL);
     m = example_model();
     double theta[4] = {0, 0, 0, 0}, scores[3];
+    INVALID(perdif_walks(m, ITEMS(3), ITEMS(0), 0, scores));
+    INVALID(perdif_walks(m, ITEMS(0), (perdif_items){NULL, 1}, 0, scores));
+    INVALID(perdif_walks(m, ITEMS(0), ITEMS(0), 0, NULL));
     INVALID(perdif_walks(m, ITEMS(1), ITEMS(3), 0, scores));
     INVALID(perdif_walks(m, ITEMS(1, 1), ITEMS(2), 0, scores));
     INVALID(perdif_walks(m, (perdif_items){0}, ITEMS(0), 0, scores));
     INVALID(perdif_walks(m, ITEMS(0), ITEMS(0), SIZE_MAX, scores));
     INVALID(perdif_score(m, ITEMS(1), 3, theta, scores));
+    INVALID(perdif_score(m, ITEMS(1), 1, (double[]){-1, 2}, scores));
+    INVALID(perdif_score(m, ITEMS(1), 0, NULL, scores));
+    INVALID(perdif_score(m, ITEMS(1), 0, theta, NULL));
     // The Free solver's Gram matrix cannot fit, even with two candidates.
     INVALID(perdif_fit(m, ITEMS(0), ITEMS(1, 2), INT_MAX - 1, PERDIF_FREE, PERDIF_RMSE,
                        theta, NULL));
@@ -821,7 +863,15 @@ static void test_recoverable_errors(void) {
     OK(perdif_score(m, ITEMS(0), 3, theta, scores));
     near(scores[1], 1);
     perdif_model_free(m);
-    assert(strlen(perdif_strerror(PERDIF_INVALID_ARGUMENT)) > 0);
+    perdif_metrics metrics;
+    INVALID(perdif_evaluate(NULL, 1, 1, &metrics));
+    INVALID(perdif_evaluate(scores, 0, 1, &metrics));
+    INVALID(perdif_evaluate(scores, 3, 0, &metrics));
+    INVALID(perdif_evaluate(scores, 3, 1, NULL));
+    INVALID(perdif_evaluate((double[]){NAN, 0}, 2, 1, &metrics));
+    INVALID(perdif_evaluate((double[]){1, INFINITY}, 2, 1, &metrics));
+    for (int s = PERDIF_OK; s <= PERDIF_NUMERICAL_ERROR; ++s)
+        assert(strlen(perdif_strerror(s)) > 0);
 }
 
 int main(void) {

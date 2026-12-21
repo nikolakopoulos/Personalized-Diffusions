@@ -2,6 +2,9 @@
 
 [Paper (PDF)](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf) · [RecSys 2019](https://doi.org/10.1145/3298689.3346985) · [Method](docs/method.md) · [C API](docs/library.md) · [Data formats](DATA.md) · [Benchmarks](benchmark/README.md) · [Technical report (PDF)](output/pdf/perdif-optimizations.pdf) · [Cite](#citation)
 
+[![PerDif CI](https://github.com/nikolakopoulos/Personalized-Diffusions/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/nikolakopoulos/Personalized-Diffusions/actions/workflows/test.yml)
+[![Production C coverage on Apple M4](benchmark/results/coverage-m4.svg)](tests/README.md#measure-production-coverage)
+
 How far should a recommender walk from a user's past interactions? PerDif learns a separate answer for each user. It starts with the items they have seen, walks on an item graph, and learns how much weight to put on each walk length.
 
 Use **libperdif** to fit a user's diffusion and score a catalog in memory. The two threaded commands use the same library to run the [Yahoo experiment](#reproduce-the-yahoo-example) with the included item models.
@@ -122,7 +125,11 @@ The tests use Python 3.8 or later with only the standard library. Tests write th
 | --- | --- |
 | `make test` | [Fitting](tests/unit/fit.c), [simplex projection](tests/unit/projection.c), [the public API](tests/unit/api.c), the example and [both commands](tests/integration/test_cli.py) on a six-item graph, plus [cache recovery](tests/integration/test_cache.py) and [solver experiments](tests/integration/test_solvers.py) |
 | `make test-yahoo` | [Input checksums](data/in/yahoo/SHA256SUMS), all learned weight vectors, the two test results above and the [validation optima](tests/integration/test_yahoo.py) |
+| `make coverage` | [Clang coverage](tests/README.md#measure-production-coverage) for the library and commands, with an HTML report and CI thresholds |
+| `make mutations` | [Sensitivity to deliberate defects](tests/README.md#measure-sensitivity-to-deliberate-defects) in scoring, fitting, traversal and reuse |
 | `make benchmark` | [Build, fit and score timings](benchmark/README.md) on a synthetic graph, with a probability and score consistency check |
+
+The [verification guide](tests/README.md) covers randomized comparisons with a dense walk, allocation and cache failures, concurrency and native SIMD. The coverage badge shows the [Apple M4 measurement](benchmark/results/coverage-m4.json). Each CI run publishes its own report.
 
 Compare the two production solvers with `python3 benchmark/hull.py --threads 1 --reps 4 --json hull.json` after `make`. The [benchmark guide](benchmark/README.md#production-hull-solver) also covers full-precision comparisons.
 

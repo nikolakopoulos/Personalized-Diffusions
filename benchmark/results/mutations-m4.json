@@ -1,0 +1,119 @@
+[
+  {
+    "name": "last outgoing edge wins",
+    "test": "properties",
+    "file": "diffusion/propagate.c",
+    "before": "dest[l] += row[l]",
+    "after": "dest[l] = row[l]",
+    "witness": "p - f->landing",
+    "result": "detected"
+  },
+  {
+    "name": "drop pull diagonal",
+    "test": "properties",
+    "file": "diffusion/propagate.c",
+    "before": "sum[l] + src[l] * m->stay[i]",
+    "after": "sum[l]",
+    "witness": "p - f->landing",
+    "result": "detected"
+  },
+  {
+    "name": "use first lane weights",
+    "test": "properties",
+    "file": "diffusion/batch.c",
+    "before": "double weight = theta[l * steps + t];",
+    "after": "double weight = theta[t];",
+    "witness": "scores[user * f->n + j]",
+    "result": "detected"
+  },
+  {
+    "name": "halve seed mass",
+    "test": "properties",
+    "file": "diffusion/batch.c",
+    "before": "1.0 / h.count",
+    "after": "0.5 / h.count",
+    "witness": "p - f->landing",
+    "result": "detected"
+  },
+  {
+    "name": "narrow ID boundary",
+    "test": "indices",
+    "file": "internal/model.h",
+    "before": "nodes - 1 <= UINT16_MAX",
+    "after": "nodes - 1 < UINT16_MAX",
+    "witness": "pd_id_bytes(",
+    "result": "detected"
+  },
+  {
+    "name": "sample cutoff",
+    "test": "dispatch",
+    "file": "diffusion/propagate.c",
+    "before": "active > PD_EDGE_SAMPLES / 4",
+    "after": "active >= PD_EDGE_SAMPLES / 4",
+    "witness": "observed == path",
+    "result": "detected"
+  },
+  {
+    "name": "direction cutoff",
+    "test": "dispatch",
+    "file": "diffusion/propagate.c",
+    "before": "4 * active >= 3",
+    "after": "4 * active > 3",
+    "witness": "observed == path",
+    "result": "detected"
+  },
+  {
+    "name": "ignore tied negatives",
+    "test": "api",
+    "file": "diffusion/walk.c",
+    "before": "scores[i] >= scores[0]",
+    "after": "scores[i] > scores[0]",
+    "witness": "fabs(x - expected)",
+    "result": "detected"
+  },
+  {
+    "name": "exclude cutoff rank",
+    "test": "api",
+    "file": "diffusion/walk.c",
+    "before": "rank <= top_n",
+    "after": "rank < top_n",
+    "witness": "fabs(x - expected)",
+    "result": "detected"
+  },
+  {
+    "name": "skip tile step zero",
+    "test": "api",
+    "file": "diffusion/tile.c",
+    "before": "candidates.ids[i] == seed ? theta[0] : 0",
+    "after": "0",
+    "witness": "fabs(x - expected)",
+    "result": "detected"
+  },
+  {
+    "name": "accept stale projection mask",
+    "test": "projection",
+    "file": "optimization/projection.c",
+    "before": "support(x, n, threshold, 1) == *mask",
+    "after": "1",
+    "witness": "!compare(x, prev, n, mode",
+    "result": "detected"
+  },
+  {
+    "name": "accept hull before a transfer",
+    "test": "hull",
+    "file": "optimization/hull.c",
+    "before": "if (gap <= tol)",
+    "after": "if (gap <= tol || *iterations == 0)",
+    "witness": "slope >=",
+    "result": "detected"
+  },
+  {
+    "name": "skip tie replay",
+    "test": "concurrency",
+    "file": "diffusion/batch.c",
+    "before": "if (ambiguous(pair->test[l].candidates, row))",
+    "after": "if (ambiguous(pair->test[l].candidates, row) && 0)",
+    "witness": "reuse[i] ==",
+    "result": "detected"
+  }
+]
