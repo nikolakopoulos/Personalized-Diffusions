@@ -1,6 +1,6 @@
 # PerDif · Personalized Diffusions for Top-N Recommendation
 
-[Paper (PDF)](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf) · [RecSys 2019](https://doi.org/10.1145/3298689.3346985) · [Method](docs/method.md) · [C API](docs/library.md) · [Data formats](DATA.md) · [Benchmarks](benchmark/README.md) · [Technical report (PDF)](output/pdf/perdif-optimizations.pdf) · [Cite](#citation)
+[Quick start](#quick-start) · [Paper (PDF)](https://www.nikolako.net/papers/NBKG_RecSys2019.pdf) · [RecSys 2019](https://doi.org/10.1145/3298689.3346985) · [Method](docs/method.md) · [C API](docs/library.md) · [Data formats](DATA.md) · [Benchmarks](benchmark/README.md) · [Technical report (PDF)](output/pdf/perdif-optimizations.pdf) · [Cite](#citation)
 
 [![PerDif CI](https://github.com/nikolakopoulos/Personalized-Diffusions/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/nikolakopoulos/Personalized-Diffusions/actions/workflows/test.yml)
 [![Production C coverage on Apple M4](benchmark/results/coverage-m4.svg)](tests/README.md#measure-production-coverage)
@@ -8,6 +8,10 @@
 How far should a recommender walk from a user's past interactions? PerDif learns a separate answer for each user. It starts with the items they have seen, walks on an item graph, and learns how much weight to put on each walk length.
 
 Use **libperdif** to fit a user's diffusion and score a catalog in memory. The two threaded commands use the same library to run the [Yahoo experiment](#reproduce-the-yahoo-example) with the included item models.
+
+**What plays next?** (2:14) · [Mathematical companion (PDF, 2 pages)](output/pdf/perdif-math.pdf)
+
+https://github.com/user-attachments/assets/14eb2428-d1a2-4eb0-bd1c-5f765e7fbc39
 
 ## Quick start
 
